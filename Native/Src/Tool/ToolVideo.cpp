@@ -557,26 +557,46 @@ void ToolVideo::syncPierce(bool on)
 	pierceOn = on;
 	applyToggleStyle(btnPierce, pierceOn);
 	// 鼠标穿透必须同步到悬浮底栏：它是独立顶层窗，全屏遮罩加 WS_EX_TRANSPARENT
-	// 并不会让它跟着穿透，录屏时底栏仍会挡住鼠标点击。演示画布是"按点穿透"，
-	// 底栏要继续可点，不走整窗穿透；开录前也不穿，否则按钮自己都点不到。
-	if (hwnd && isRecording && !win->isDemoMode()) {
-		LONG_PTR ex = GetWindowLongPtr(hwnd, GWL_EXSTYLE);
-		const bool now = (ex & WS_EX_TRANSPARENT) != 0;
-		if (now != on) {
-			if (on) {
-				ex |= WS_EX_LAYERED | WS_EX_TRANSPARENT;
-				SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA);
-				if (GetCapture() == hwnd) ReleaseCapture();
-				hideHoverTip();
-			}
-			else {
-				ex &= ~(WS_EX_LAYERED | WS_EX_TRANSPARENT);
-			}
-			SetWindowLongPtr(hwnd, GWL_EXSTYLE, ex);
-			SetWindowPos(hwnd, nullptr, 0, 0, 0, 0,
-				SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
-		}
+	// 并不会让它跟着穿透，录屏时底栏仍会挡住鼠标点击。
+	applyPierceStyle(piercedNow());
+}
+
+bool ToolVideo::piercedNow() const
+{
+	// 穿透只认「真在录」这一刻：开录前底栏必须可点（播放/GIF/音频都在上面），
+	// 演示画布走的是"按点穿透"，它的底栏也要一直能操作。
+	return pierceOn && isRecording && win && !win->isDemoMode();
+}
+
+void ToolVideo::applyPierceStyle(bool on)
+{
+	if (!hwnd) return;
+	LONG_PTR ex = GetWindowLongPtr(hwnd, GWL_EXSTYLE);
+	const bool now = (ex & WS_EX_TRANSPARENT) != 0;
+	if (now == on) return;
+	if (on) {
+		ex |= WS_EX_LAYERED | WS_EX_TRANSPARENT;
+		if (GetCapture() == hwnd) ReleaseCapture();
+		hideHoverTip();
 	}
+	else {
+		ex &= ~(WS_EX_LAYERED | WS_EX_TRANSPARENT);
+	}
+	// 先写扩展样式，再设分层属性：SetLayeredWindowAttributes 只认已经是 WS_EX_LAYERED 的窗口，
+	// 顺序反了会静默失败，窗口就成了"分层但没属性"的样子（合成器当它全透明）。
+	SetWindowLongPtr(hwnd, GWL_EXSTYLE, ex);
+	if (on) SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA);
+	SetWindowPos(hwnd, nullptr, 0, 0, 0, 0,
+		SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+}
+
+LRESULT ToolVideo::onHitTest(const POINT pos)
+{
+	// 穿透中整窗让开鼠标。只靠扩展样式不保险（Composition 窗口上命中测试未必跳过它），
+	// 这里再补一条：HTTRANSPARENT 把这一下交给同线程的下层窗口（录屏遮罩，它同样穿透），
+	// 最终落到被录的程序上 —— 与 SelectionChrome 的做法一致。
+	if (piercedNow()) return HTTRANSPARENT;
+	return ToolbarWindow::onHitTest(pos);
 }
 
 void ToolVideo::startRecord()
@@ -595,6 +615,9 @@ void ToolVideo::startRecord()
 	cancelAnnotSelect();
 	if (selectIndex == 0) win->startMp4(selectSpeaker, selectMic);
 	else win->startGif();
+	// 开录后再同步一次穿透状态：设置里关掉「默认穿透」、开录前自己点开穿透钮时，
+	// beginVideoCapture 不会再切一次，底栏得按录制的实际状态（win->mouseTransparent()）跟上
+	syncPierce(win->mouseTransparent());
 }
 
 void ToolVideo::setPaused(bool on)

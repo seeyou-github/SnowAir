@@ -27,6 +27,10 @@ public:
 	void syncPierce(bool on);
 	float getBtnCenterX() const;
 	const std::wstring& curAnnotId() const { return curAnnotId_; }
+protected:
+	// 穿透态下整窗让开鼠标：Composition 窗口只加 WS_EX_TRANSPARENT 在命中测试里
+	// 不保证被跳过，必须让 WM_NCHITTEST 也返回 HTTRANSPARENT（同 SelectionChrome）
+	LRESULT onHitTest(const POINT pos) override;
 private:
 	void onCreated() override;
 	void onDpiAdopted() override;
@@ -47,6 +51,10 @@ private:
 	void applyToggleStyle(Ling::Button* btn, bool selected);
 	void applyAnnotSelect(const std::wstring& id);
 	void onAnnotClick(const std::wstring& id);
+	// 穿透态：演示画布是"按点穿透"，底栏要一直点得动；开录前也不穿，否则按钮自己都点不到
+	bool piercedNow() const;
+	// 把穿透样式真正落到本窗口上（分层 + 穿透 + alpha 255），幂等
+	void applyPierceStyle(bool on);
 	void onGifClick();
 	void updateAudioButtons();
 	Ling::Button* makeIconBtn(const std::wstring& code, const std::wstring& id = L"");
