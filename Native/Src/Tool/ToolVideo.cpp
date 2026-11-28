@@ -556,6 +556,27 @@ void ToolVideo::syncPierce(bool on)
 {
 	pierceOn = on;
 	applyToggleStyle(btnPierce, pierceOn);
+	// 鼠标穿透必须同步到悬浮底栏：它是独立顶层窗，全屏遮罩加 WS_EX_TRANSPARENT
+	// 并不会让它跟着穿透，录屏时底栏仍会挡住鼠标点击。演示画布是"按点穿透"，
+	// 底栏要继续可点，不走整窗穿透；开录前也不穿，否则按钮自己都点不到。
+	if (hwnd && isRecording && !win->isDemoMode()) {
+		LONG_PTR ex = GetWindowLongPtr(hwnd, GWL_EXSTYLE);
+		const bool now = (ex & WS_EX_TRANSPARENT) != 0;
+		if (now != on) {
+			if (on) {
+				ex |= WS_EX_LAYERED | WS_EX_TRANSPARENT;
+				SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA);
+				if (GetCapture() == hwnd) ReleaseCapture();
+				hideHoverTip();
+			}
+			else {
+				ex &= ~(WS_EX_LAYERED | WS_EX_TRANSPARENT);
+			}
+			SetWindowLongPtr(hwnd, GWL_EXSTYLE, ex);
+			SetWindowPos(hwnd, nullptr, 0, 0, 0, 0,
+				SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+		}
+	}
 }
 
 void ToolVideo::startRecord()

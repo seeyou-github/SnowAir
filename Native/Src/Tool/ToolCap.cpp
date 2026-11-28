@@ -619,6 +619,8 @@ void ToolCap::syncOcrTranslateButtons()
 	// 面板开关会改变可见槽位（OCR/翻译时只留「翻译」「关闭」），按钮显隐与宽度都要跟着更新。
 	applySlotVisibility();
 	refreshSize();
+	// 宽度变了要重新贴边，否则栏左端不动、右端缩回去，看起来像没变。
+	winCap->layoutTool(this);
 }
 
 void ToolCap::selectAnnotTool(const std::wstring& id)

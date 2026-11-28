@@ -4714,10 +4714,10 @@ bool WinCap::handleLayerCancel(bool fromToolbar)
 	// 演示画布：右键最多退到"取消选中/取消工具"（上面 1–5 层），
 	// 不能再往下走 enterReselect —— 那会把全屏画布拆回"查找元素"框选态
 	if (demoMode) return false;
-	// 6) 已框选（Adjust/标注）→ 回到查找元素
+	// 6) 截图已框选 / 标注态：右键直接退出，不再先退回「查找元素」让人点第二下。
+	//    上面 1–5 层（编辑中 / 草稿 / 选中标注 / 属性开关 / 当前工具）仍逐层取消。
 	if (stage == CapStage::Adjust || annotLive) {
-		enterReselect();
-		return false;
+		return true;
 	}
 	// 7) 查找元素态 → 退出截图
 	return true;
@@ -5683,6 +5683,9 @@ void WinCap::startOcrInternal(bool translateMode)
 			});
 		}
 		syncOcrPanel();
+		// 面板可能由快捷键/命令直接打开（没走工具栏点击）：在这里统一通知截图栏
+		// 同步选中态与可见槽位（OCR/翻译时只留「翻译」「关闭」，宽度自适应）。
+		if (toolCap) toolCap->syncOcrTranslateButtons();
 		// 这里**不能**给结果面板加「排除出捕获」：用户常要用别的截图/录屏工具把这个识别结果
 		// 拍下来（反馈问题、分享），一旦排除掉，对方的截图里就只剩"被盖住的底图"，看着就像结果没了。
 		// 面板随截图会话结束而销毁，不会残留到下一次截图里，所以不排除不会造成"拍到上次结果"。

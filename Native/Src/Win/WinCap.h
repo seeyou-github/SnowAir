@@ -114,6 +114,7 @@ public:
 	void forwardKey(UINT key) override;
 	void setMouseTransparent(bool transparent);
 	bool mouseTransparent() const { return isMouseTransparent; }
+	bool isDemoMode() const { return demoMode; }
 	// 会话开始那一刻前台窗口的应用名（不含扩展名）；供 {{FOCUS_WINDOW_APP_NAME}} 用
 	const std::wstring& focusAppName() const { return focusAppName_; }
 	// 「录制中显示按键」：全局键盘钩子把按键组合写进来（钩子回调在 UI 线程，可直接调用）
