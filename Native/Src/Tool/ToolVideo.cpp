@@ -178,7 +178,8 @@ Ling::Button* ToolVideo::makeIconBtn(const std::wstring& code, const std::wstrin
 	if (auto label = ToolbarStore::textLabelOf(id); !label.empty()) {
 		btn->setText(label);
 		btn->setFontFamily(L"");
-		btn->setFontSize(11.f);
+		// 本条工具栏的图标固定用 Icon::Size 绘制，标签字号按它派生，别写死 11
+		btn->setFontSize(ToolbarTheme::labelSizeForIcon(Icon::Size));
 	}
 	else {
 		btn->setText(code);

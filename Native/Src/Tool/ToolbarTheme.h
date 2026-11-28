@@ -26,7 +26,33 @@ namespace ToolbarTheme
 	inline float propBtnSize{ 42.f };
 	inline float propIconInner{ 34.f };
 	// 主栏/属性栏图标字号（随「工具栏尺寸」大中小切换）
-	inline float iconSize{ 24.f };
+	inline constexpr float iconSizeFor(int sizeMode)
+	{
+		// 0 大 / 1 中 / 2 小（与 ToolCap::refreshSize 的 btnSize 档位一致）
+		return (sizeMode == 0) ? 24.f : (sizeMode == 2 ? 21.f : 22.f);
+	}
+	// 文字标签（录屏 / OCR / Gif）字号：图标字形墨迹约为 0.8em，标签取 0.64 倍
+	// 才既不显小，又能让「录屏」两字放进按钮本体（btnSize - hoverInset*2）。
+	// 所有调用点统一走这里，别再写字面量。
+	inline constexpr float labelSizeForIcon(float icon)
+	{
+		return icon * 0.64f;
+	}
+	inline constexpr float labelSizeFor(int sizeMode)
+	{
+		return labelSizeForIcon(iconSizeFor(sizeMode));
+	}
+	inline float iconSize{ 24.f };                  // 初始值，运行时由 applySizeMode 刷新
+	inline float labelSize{ labelSizeForIcon(24.f) };
+	// 设置页排序 chip（固定 36×36）与预览条（按钮 27~36）的标签字号
+	inline constexpr float labelSizeChip{ 14.f };
+	inline constexpr float labelSizePreview{ 13.f };
+	// 切换「工具栏尺寸」时图标与标签字号一起刷新
+	inline void applySizeMode(int sizeMode)
+	{
+		iconSize = iconSizeFor(sizeMode);
+		labelSize = labelSizeFor(sizeMode);
+	}
 	inline constexpr float caretSize{ 6.f };
 	// 属性气泡与主栏/上级栏的统一间距
 	inline constexpr float propBubbleGap{ 2.f };

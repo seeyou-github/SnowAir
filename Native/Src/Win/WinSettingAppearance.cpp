@@ -1429,6 +1429,9 @@ void WinSettingAppearance::tbRefreshPreview()
     ToolbarTheme::refresh();   // 预览条与实际工具栏共用同一套运行时色板
     const int sizeMode = Setting::get() ? Setting::get()->getToolbarSize() : 1;
     const float previewBtn = (sizeMode == 0) ? 36.f : (sizeMode == 2 ? 27.f : 30.f);
+    // 预览按钮比真实按钮小一档，标签字号跟着按钮宽收一档，避免 27px 小按钮里「录屏」被裁
+    const float previewLabel = (previewBtn >= 36.f) ? ToolbarTheme::labelSizeChip
+        : (previewBtn >= 30.f ? ToolbarTheme::labelSizePreview : 12.f);
     // 预览条**镜像实际工具栏**（同一套 ToolbarTheme 常量）——所见即所得：
     // 实际是白底就画白底，另加 1px 描边（白底叠在白色卡片上才看得出边界）。
     auto* bar = tbPreviewWrap->makeChild<Ling::Node>();
@@ -1462,7 +1465,7 @@ void WinSettingAppearance::tbRefreshPreview()
         if (auto label = ToolbarStore::textLabelOf(id); !label.empty()) {
             b->setText(label);
             b->setFontFamily(L"");
-            b->setFontSize(11.f);
+            b->setFontSize(previewLabel);   // 与 chip / 真实工具栏同一来源
         }
         else if (id == L"record-time") {
             b->setText(L"00:00");
@@ -1509,7 +1512,7 @@ Ling::Button* WinSettingAppearance::tbMakeChip(const std::wstring& id, bool acti
         if (auto label = ToolbarStore::textLabelOf(id); !label.empty()) {
             b->setText(label);
             b->setFontFamily(L"");
-            b->setFontSize(11.f);
+            b->setFontSize(ToolbarTheme::labelSizeChip);   // chip 固定 36×36
         }
         else if (id == L"record-time") {
             b->setText(L"00:00");
@@ -1630,7 +1633,7 @@ void WinSettingAppearance::tbShowGhost(const std::wstring& id, POINT pos)
     else if (auto label = ToolbarStore::textLabelOf(id); !label.empty()) {
         tbGhostIcon->setText(label);
         tbGhostIcon->setFontFamily(L"");
-        tbGhostIcon->setFontSize(11.f);
+        tbGhostIcon->setFontSize(ToolbarTheme::labelSizeChip);
     }
     else if (id == L"record-time") {
         tbGhostIcon->setText(L"00:00");

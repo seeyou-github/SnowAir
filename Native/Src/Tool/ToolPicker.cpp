@@ -88,7 +88,7 @@ void ToolPicker::applyToolbarSize()
 	const int mode = Setting::get() ? Setting::get()->getToolbarSize() : 1;
 	ToolbarTheme::propBtnSize = (mode == 0) ? 48.f : (mode == 2 ? 39.f : 42.f);
 	ToolbarTheme::propIconInner = ToolbarTheme::propBtnSize - 8.f;
-	ToolbarTheme::iconSize = (mode == 0) ? 24.f : (mode == 2 ? 21.f : 22.f);
+	ToolbarTheme::applySizeMode(mode);   // 图标 + 文字标签字号一起刷新
 	ToolbarTheme::propGap = (mode == 0) ? 18.f : (mode == 2 ? 14.f : 16.f);
 	const float edge = (mode == 0) ? 12.f : (mode == 2 ? 9.f : 10.f);
 	const float n = static_cast<float>(items.size());

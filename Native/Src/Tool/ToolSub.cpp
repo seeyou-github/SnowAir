@@ -174,7 +174,7 @@ ToolSub::ToolSub(AnnotHost* win) : ToolbarWindow(), win(win)
 	iconInner = btnSize - 8.f;
 	ToolbarTheme::propBtnSize = btnSize;
 	ToolbarTheme::propIconInner = iconInner;
-	ToolbarTheme::iconSize = (sizeMode == 0) ? 24.f : (sizeMode == 2 ? 21.f : 22.f);
+	ToolbarTheme::applySizeMode(sizeMode);   // 图标 + 文字标签字号一起刷新
 	ToolbarTheme::propPad = (sizeMode == 0) ? 12.f : (sizeMode == 2 ? 9.f : 10.f);
 	ToolbarTheme::propGap = (sizeMode == 0) ? 18.f : (sizeMode == 2 ? 14.f : 16.f);
 	g_toolSubs.push_back(this);
@@ -3607,7 +3607,7 @@ void ToolSub::initSize(int btnCount, bool withColors, bool centerOnBtn, float ex
 	iconInner = btnSize - 8.f;
 	ToolbarTheme::propBtnSize = btnSize;
 	ToolbarTheme::propIconInner = iconInner;
-	ToolbarTheme::iconSize = (sizeMode == 0) ? 24.f : (sizeMode == 2 ? 21.f : 22.f);
+	ToolbarTheme::applySizeMode(sizeMode);   // 图标 + 文字标签字号一起刷新
 	ToolbarTheme::propPad = (sizeMode == 0) ? 12.f : (sizeMode == 2 ? 9.f : 10.f);
 	ToolbarTheme::propGap = (sizeMode == 0) ? 18.f : (sizeMode == 2 ? 14.f : 16.f);
 	const int nIcons = btnCount + (withColors ? 1 : 0);
@@ -3636,7 +3636,7 @@ void ToolSub::applyToolbarSize()
 	iconInner = btnSize - 8.f;
 	ToolbarTheme::propBtnSize = btnSize;
 	ToolbarTheme::propIconInner = iconInner;
-	ToolbarTheme::iconSize = (mode == 0) ? 24.f : (mode == 2 ? 21.f : 22.f);
+	ToolbarTheme::applySizeMode(mode);   // 图标 + 文字标签字号一起刷新
 	ToolbarTheme::propPad = (mode == 0) ? 12.f : (mode == 2 ? 9.f : 10.f);
 	ToolbarTheme::propGap = (mode == 0) ? 18.f : (mode == 2 ? 14.f : 16.f);
 	if (contentNode) {

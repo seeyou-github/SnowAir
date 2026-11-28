@@ -71,7 +71,7 @@ void ToolCap::refreshSize()
 	// 0 小 / 1 中 / 2 大：主工具栏高度 38 / 42 / 48。
 	const int sizeMode = Setting::get() ? Setting::get()->getToolbarSize() : 1;
 	btnSize = (sizeMode == 0) ? 48.f : (sizeMode == 2 ? 39.f : 42.f);
-	ToolbarTheme::iconSize = (sizeMode == 0) ? 24.f : (sizeMode == 2 ? 21.f : 22.f);
+	ToolbarTheme::applySizeMode(sizeMode);   // 图标 + 文字标签字号一起刷新
 	ToolbarTheme::propPad = (sizeMode == 0) ? 12.f : (sizeMode == 2 ? 9.f : 10.f);
 	ToolbarTheme::propGap = (sizeMode == 0) ? 18.f : (sizeMode == 2 ? 14.f : 16.f);
 	ToolbarTheme::paddingRight = (sizeMode == 0) ? 24.f : (sizeMode == 2 ? 20.f : 22.f);
@@ -877,8 +877,8 @@ void ToolCap::onCreated()
 			setSlotIcon(btn, storeId, formIcon.empty() ? std::wstring(btnCodes[i]) : formIcon,
 				ToolbarTheme::iconNormal);
 			styleToolbarBtn(btn);
-			btn->setFontFamily(Icon::Family);
-			btn->setFontSize(ToolbarTheme::iconSize);
+			// 字体族/字号由 setSlotIcon 按「图标 or 文字标签」自行决定，这里不能再覆盖，
+			// 否则录屏/OCR 的文字会被按图标字号（22~24）渲染而撑破按钮。
 			applyActionColors(btn);
 			btn->onClick.add([this](Ling::Button* btn) { onClick(btn); });
 			if (winPin && id == L"close") {
@@ -1147,8 +1147,8 @@ void ToolCap::setSlotIcon(Ling::Button* btn, const std::wstring& toolId,
 	// 这几个按钮用短文字代替图标字形，按钮自身的圆角矩形背景/边框保持不变。
 	if (auto label = ToolbarStore::textLabelOf(toolId); !label.empty()) {
 		btn->setText(label);
-		btn->setFontFamily(L"");
-		btn->setFontSize(11.f);
+		btn->setFontFamily(L"");                       // 系统 UI 字体（雅黑）
+		btn->setFontSize(ToolbarTheme::labelSize);     // 与图标同档位，别再写死 11
 		return;
 	}
 	for (auto it = slotOverlays.begin(); it != slotOverlays.end(); ++it) {
@@ -1159,14 +1159,20 @@ void ToolCap::setSlotIcon(Ling::Button* btn, const std::wstring& toolId,
 	}
 	const auto* def = ToolInitial::find(ToolInitial::defIdOfSlot(toolId));
 	const auto* form = def ? ToolInitial::currentForm(*def) : nullptr;
+	// 普通图标：两个分支都显式还原图标字体/字号 —— 该槽位可能刚从文字标签
+	// （OCR ↔ 翻译）切回来，不能指望调用方提前设好。
 	if (form && form->overlayGlyph) {
 		btn->setText(L"");
+		btn->setFontFamily(Icon::Family);
+		btn->setFontSize(ToolbarTheme::iconSize);
 		if (auto* stack = ToolIcon::overlayGlyph(btn, form->glyph, form->overlayGlyph, ToolbarTheme::iconSize,
 			color, ToolIcon::withAlpha(color, 0x40u)))
 			slotOverlays.push_back({ btn, stack });
 	}
 	else {
 		btn->setText(fallback);
+		btn->setFontFamily(Icon::Family);
+		btn->setFontSize(ToolbarTheme::iconSize);
 	}
 }
 
