@@ -31,6 +31,9 @@ protected:
 	void layout() override;
 	void onMinMaxInfo(MINMAXINFO* mmi) override;
 	LRESULT onHitTest(const POINT pos) override;
+	// 客户区坐标（物理像素）是否落在本窗自己的可交互控件上（按钮 / 滑条 / 输入框）。
+	// 穿透相关的子类要靠它区分「点在按钮上」和「点在条身空白处」。
+	bool hitOwnControl(POINT clientPt) const;
 
 	Ling::Canvas* canvas{ nullptr };
 	Ling::Node* contentNode{ nullptr };

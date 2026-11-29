@@ -28,8 +28,8 @@ public:
 	float getBtnCenterX() const;
 	const std::wstring& curAnnotId() const { return curAnnotId_; }
 protected:
-	// 穿透态下整窗让开鼠标：Composition 窗口只加 WS_EX_TRANSPARENT 在命中测试里
-	// 不保证被跳过，必须让 WM_NCHITTEST 也返回 HTTRANSPARENT（同 SelectionChrome）
+	// 穿透模式下按点让开鼠标：压在按钮 / 拖拽手柄上是 HTCLIENT（录制中暂停、保存、
+	// 完成都得点得动），只有条身空白处才返回 HTTRANSPARENT 把这一下交给下层
 	LRESULT onHitTest(const POINT pos) override;
 private:
 	void onCreated() override;
@@ -51,10 +51,17 @@ private:
 	void applyToggleStyle(Ling::Button* btn, bool selected);
 	void applyAnnotSelect(const std::wstring& id);
 	void onAnnotClick(const std::wstring& id);
-	// 穿透态：演示画布是"按点穿透"，底栏要一直点得动；开录前也不穿，否则按钮自己都点不到
+	// 是否处于穿透模式：录制中且穿透按钮开着（演示画布走"按点穿透"，底栏一直可操作）
 	bool piercedNow() const;
-	// 把穿透样式真正落到本窗口上（分层 + 穿透 + alpha 255），幂等
-	void applyPierceStyle(bool on);
+	// 把「这一刻让不让开鼠标」落到窗口扩展样式上（只切 WS_EX_TRANSPARENT，幂等）；
+	// 穿透模式期间分层属性常驻，避免光标频繁进出按钮时反复刷窗口框架
+	void applyPierceStyle(bool passThrough);
+	// 退出穿透模式：停轮询 + 连分层一起摘干净（窗口可能被复用）
+	// 按当前光标位置决定这一刻穿不穿：压在按钮/拖拽手柄上就临时摘掉穿透样式，
+	// 落在条身空白处再穿上。WS_EX_TRANSPARENT 一挂上窗口就收不到鼠标消息，
+	// 没法靠 onHitTest 实时判断，只能像演示白板那样用定时器轮询光标。
+	void updatePierceHit();
+	void resetPierceStyle();
 	void onGifClick();
 	void updateAudioButtons();
 	Ling::Button* makeIconBtn(const std::wstring& code, const std::wstring& id = L"");
@@ -113,4 +120,8 @@ private:
 	static constexpr float timerW{ 56.f };
 	static constexpr float spliterW{ 1.f };
 	static constexpr UINT tickTimerId{ 100 };
+	// 穿透模式下轮询光标位置（25ms ≈ 40Hz，只在录制中跑；比这更慢时
+	// 鼠标刚移到按钮上就点，容易点空一次）
+	static constexpr UINT pierceTimerId{ 102 };
+	static constexpr UINT pierceTickMs{ 25 };
 };

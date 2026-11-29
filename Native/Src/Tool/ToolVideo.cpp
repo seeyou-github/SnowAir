@@ -557,13 +557,21 @@ void ToolVideo::syncPierce(bool on)
 {
 	pierceOn = on;
 	applyToggleStyle(btnPierce, pierceOn);
-	// 鼠标穿透必须同步到悬浮底栏：它是独立顶层窗，全屏遮罩加 WS_EX_TRANSPARENT
-	// 并不会让它跟着穿透，录屏时底栏仍会挡住鼠标点击。
+	// 穿透必须同步到悬浮底栏：它是独立顶层窗，全屏遮罩加 WS_EX_TRANSPARENT 并不会
+	// 让它跟着穿透，录屏时底栏仍会挡住鼠标点击。
+	// 但底栏**不能整窗穿透**：录制中还要点暂停、保存、完成，整窗一穿就全点不动了。
+	// 所以走"按点穿透"——定时器轮询光标，压在按钮上临时摘掉穿透样式，空白处再穿上。
 	// TEMP-LOG
 	dbglog::line("[PIERCE] syncPierce(on=%d) hwnd=%p pierceOn=%d rec=%d demo=%d piercedNow=%d",
 		(int)on, hwnd, (int)pierceOn, (int)isRecording, win ? (int)win->isDemoMode() : -1,
 		(int)piercedNow());
-	applyPierceStyle(piercedNow());
+	if (piercedNow()) {
+		setTimer(pierceTickMs, pierceTimerId);
+		updatePierceHit();   // 立刻按当前光标位置定一次，不留 25ms 的空窗
+	}
+	else {
+		resetPierceStyle();
+	}
 }
 
 bool ToolVideo::piercedNow() const
@@ -573,54 +581,109 @@ bool ToolVideo::piercedNow() const
 	return pierceOn && isRecording && win && !win->isDemoMode();
 }
 
-void ToolVideo::applyPierceStyle(bool on)
+// passThrough = 这一刻让不让开鼠标。
+// 穿透模式期间分层属性（WS_EX_LAYERED + alpha 255）常驻，这里只切 WS_EX_TRANSPARENT
+// 一个位；否则光标每次进出按钮都要增删分层，就得重刷窗口框架，25ms 一次来回切会抖。
+void ToolVideo::applyPierceStyle(bool passThrough)
 {
 	if (!hwnd) return;
 	LONG_PTR ex = GetWindowLongPtr(hwnd, GWL_EXSTYLE);
 	const LONG_PTR exBefore = ex;
 	const bool now = (ex & WS_EX_TRANSPARENT) != 0;
-	if (now == on) {
-		dbglog::line("[PIERCE] applyPierceStyle(on=%d) nochange ex=0x%08X", (int)on, (unsigned)exBefore);
-		return;
-	}
-	if (on) {
+	if (now == passThrough) return;
+	if (passThrough) {
 		ex |= WS_EX_LAYERED | WS_EX_TRANSPARENT;
 		if (GetCapture() == hwnd) ReleaseCapture();
 		hideHoverTip();
 	}
 	else {
-		ex &= ~(WS_EX_LAYERED | WS_EX_TRANSPARENT);
+		ex &= ~WS_EX_TRANSPARENT;
 	}
+	const bool layeredChanged = ((exBefore & WS_EX_LAYERED) != 0) != ((ex & WS_EX_LAYERED) != 0);
 	// 先写扩展样式，再设分层属性：SetLayeredWindowAttributes 只认已经是 WS_EX_LAYERED 的窗口，
 	// 顺序反了会静默失败，窗口就成了"分层但没属性"的样子（合成器当它全透明）。
 	SetWindowLongPtr(hwnd, GWL_EXSTYLE, ex);
 	BOOL lwaOk = TRUE;
 	DWORD lwaErr = 0;
-	if (on) {
+	if (layeredChanged && passThrough) {
 		lwaOk = SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA);
 		if (!lwaOk) lwaErr = GetLastError();
+		SetWindowPos(hwnd, nullptr, 0, 0, 0, 0,
+			SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
 	}
+	// TEMP-LOG
+	dbglog::line("[PIERCE] applyPierceStyle(pass=%d) hwnd=%p ex 0x%08X -> 0x%08X LWA=%d err=%lu visible=%d rect=[%d,%d %dx%d]",
+		(int)passThrough, hwnd, (unsigned)exBefore, (unsigned)GetWindowLongPtr(hwnd, GWL_EXSTYLE),
+		(int)lwaOk, lwaErr, (int)IsWindowVisible(hwnd), x, y, (int)w, (int)h);
+}
+
+// 退出穿透模式（收工 / 关掉穿透按钮）：连分层一起摘掉，窗口恢复成普通顶层窗。
+// 必须真的摘干净 —— 窗口可能被复用，残留的样式会让下一次框选阶段按钮点不动。
+void ToolVideo::resetPierceStyle()
+{
+	killTimer(pierceTimerId);
+	if (!hwnd) return;
+	LONG_PTR ex = GetWindowLongPtr(hwnd, GWL_EXSTYLE);
+	if ((ex & (WS_EX_LAYERED | WS_EX_TRANSPARENT)) == 0) return;
+	SetWindowLongPtr(hwnd, GWL_EXSTYLE, ex & ~(WS_EX_LAYERED | WS_EX_TRANSPARENT));
 	SetWindowPos(hwnd, nullptr, 0, 0, 0, 0,
 		SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
 	// TEMP-LOG
-	dbglog::line("[PIERCE] applyPierceStyle(on=%d) hwnd=%p ex 0x%08X -> 0x%08X LWA=%d err=%lu visible=%d rect=[%d,%d %dx%d]",
-		(int)on, hwnd, (unsigned)exBefore, (unsigned)GetWindowLongPtr(hwnd, GWL_EXSTYLE),
-		(int)lwaOk, lwaErr, (int)IsWindowVisible(hwnd), x, y, (int)w, (int)h);
+	dbglog::line("[PIERCE] resetPierceStyle hwnd=%p ex 0x%08X -> 0x%08X",
+		hwnd, (unsigned)ex, (unsigned)GetWindowLongPtr(hwnd, GWL_EXSTYLE));
+}
+
+// 按点穿透：只在"光标压到按钮/拖拽手柄"时才把穿透样式摘掉。
+// 整窗穿透会把底栏变成一块死板 —— 录制中暂停、保存、完成全都点不动，
+// 所以必须按光标位置实时切换，切换点只看「这一下是不是落在自家控件上」。
+void ToolVideo::updatePierceHit()
+{
+	if (!hwnd) return;
+	if (!piercedNow()) {
+		resetPierceStyle();
+		return;
+	}
+	POINT screen{};
+	if (!GetCursorPos(&screen)) {
+		applyPierceStyle(true);
+		return;
+	}
+	POINT client = screen;
+	ScreenToClient(hwnd, &client);
+	RECT rc{};
+	GetClientRect(hwnd, &rc);
+	// 条身空白（含边上那圈透明阴影）一律穿掉，交给被录的程序；压在控件上则留给自己
+	const bool onControl = PtInRect(&rc, client) != FALSE && hitOwnControl(client);
+	applyPierceStyle(!onControl);
 }
 
 LRESULT ToolVideo::onHitTest(const POINT pos)
 {
-	// 穿透中整窗让开鼠标。只靠扩展样式不保险（Composition 窗口上命中测试未必跳过它），
-	// 这里再补一条：HTTRANSPARENT 把这一下交给同线程的下层窗口（录屏遮罩，它同样穿透），
-	// 最终落到被录的程序上 —— 与 SelectionChrome 的做法一致。
-	const bool pierced = piercedNow();
-	const LRESULT ret = pierced ? HTTRANSPARENT : ToolbarWindow::onHitTest(pos);
-	// TEMP-LOG：命中测试每帧都在跑，只在结果变化时打一行
+	// 穿透模式下按点判定：压在按钮/拖拽手柄上是 HTCLIENT，只有条身空白处才把这一下
+	// 让给下层（录屏遮罩同样穿透 → 最终落到被录的程序上）。
+	// 定时器已经按光标位置收回了样式，这里再兜一层：样式切换有一帧延迟，
+	// 布局层面的命中先判对，按钮就不会偶发点空。
+	if (piercedNow()) {
+		POINT client = pos;
+		ScreenToClient(hwnd, &client);
+		if (!hitOwnControl(client)) {
+			// TEMP-LOG：命中测试每帧都在跑，只在结果变化时打一行
+			static bool lastTransparent = false;
+			if (!lastTransparent) {
+				lastTransparent = true;
+				dbglog::line("[PIERCE] ToolVideo::onHitTest -> HTTRANSPARENT pos=[%ld,%ld]",
+					(long)pos.x, (long)pos.y);
+			}
+			return HTTRANSPARENT;
+		}
+	}
+	const LRESULT ret = ToolbarWindow::onHitTest(pos);
+	// TEMP-LOG
 	static LRESULT lastHit = -1;
 	if (ret != lastHit) {
 		lastHit = ret;
 		dbglog::line("[PIERCE] ToolVideo::onHitTest -> %s (pierced=%d) pos=[%ld,%ld]",
-			ret == HTTRANSPARENT ? "HTTRANSPARENT" : "HTCLIENT/other", (int)pierced,
+			ret == HTTRANSPARENT ? "HTTRANSPARENT" : "HTCLIENT/other", (int)piercedNow(),
 			(long)pos.x, (long)pos.y);
 	}
 	return ret;
@@ -744,6 +807,10 @@ void ToolVideo::updateTimerText()
 
 void ToolVideo::onTimerCB(UINT id)
 {
+	if (id == pierceTimerId) {
+		updatePierceHit();
+		return;
+	}
 	if (id == peekTimerId) {
 		killTimer(peekTimerId);
 		if (peekEdge_ != PeekEdge::None && !peekHidden_ && !draggingBar) peekCollapse();
@@ -768,6 +835,9 @@ void ToolVideo::saveFile()
 	if (!isRecording) return;
 	hide();
 	killTimer(tickTimerId);
+	// 收工即退出穿透模式：编码收尾这几百毫秒不必再轮询光标；窗口若被复用，
+	// 残留的 WS_EX_TRANSPARENT 会让下一次框选阶段按钮点不动
+	resetPierceStyle();
 	// 先把屏幕上的选框/遮罩收掉：stopRecord() 要等编码收尾，那几百毫秒不该让用户干等
 	win->hideRecordOverlay();
 	auto srcPath = win->stopRecord();
@@ -825,6 +895,7 @@ void ToolVideo::finishRecord(bool toClipboard)
 {
 	hide();
 	killTimer(tickTimerId);
+	resetPierceStyle();            // 同 saveFile：退出穿透模式，别留残留样式
 	// 同 saveFile：先收屏幕上的选框/遮罩，再等编码收尾
 	win->hideRecordOverlay();
 	// 取消（✕）= 放弃这次录制（userAbort）：收尾阶段的失败不再弹「录屏失败」
