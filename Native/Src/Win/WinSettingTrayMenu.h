@@ -11,6 +11,7 @@
  *   · 顺序、显隐、快捷键都存在 Setting 里（features.trayMenuOrder / trayMenuOn / trayMenuOff + shortcutKey）；
  *   · 快捷键与「全局热键」页共用同一套键位（同一批 id），跨页冲突由 Setting::findShortcutOwner 判定；
  *   · 「设置」「退出」是固定项：不能关闭、不能拖、不能设快捷键，恒在最下方（设置上方由托盘菜单画分割线）。
+ *     本页不再展示这两行，但它们仍在托盘右键菜单里（只删 UI，不删功能）。
  */
 class WinSettingTrayMenu : public Ling::Node
 {

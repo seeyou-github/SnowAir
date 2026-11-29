@@ -241,7 +241,12 @@ void WinSettingTrayMenu::rebuildList()
 
 	rows.clear();
 	listHost->removeAllChildren();
-	for (const auto& id : order) buildRow(listHost, id);
+	// 「设置」「退出」仍由托盘右键菜单使用（见 Setting::getTrayMenuOrder / Tray.cpp），
+	// 但本设置页不再展示这两行：只跳过 UI，不动 order，固定项依旧在末尾且不被拖动。
+	for (const auto& id : order) {
+		if (Setting::trayMenuItemFixed(id)) continue;
+		buildRow(listHost, id);
+	}
 	win->layout();
 	win->refresh();
 }
