@@ -4069,8 +4069,8 @@ void WinCap::layoutTool(ToolbarWindow* tool)
     const bool fitAbove = (maskTopScr - gap - visualH) >= mi.rcWork.top;
 
     // 可视栏横向对齐：按「功能设置 → 其他功能 → 工具栏对齐」贴选区左缘 / 右缘 / 中线
-    //（默认左对齐，与左上角信息栏同侧）
-    const int align = Setting::get() ? Setting::get()->getCaptureToolbarAlign() : 0;
+    //（默认右对齐）
+    const int align = Setting::get() ? Setting::get()->getCaptureToolbarAlign() : 1;
     int toolX = maskLeftScr - pad;
     if (align == 1) {
         // 右对齐：可视栏右缘贴选区右缘

@@ -1063,7 +1063,7 @@ void Setting::setPinWheelAction(int v)
 	f.SetNamedValue(L"pinZoomAtCursor", JsonValue::CreateBooleanValue(v != 1));
 	save();
 }
-int Setting::getCaptureToolbarAlign() { return featInt(L"captureToolbarAlign", 0); }
+int Setting::getCaptureToolbarAlign() { return featInt(L"captureToolbarAlign", 1); }
 void Setting::setCaptureToolbarAlign(int v) { setFeatInt(L"captureToolbarAlign", v < 0 ? 0 : (v > 2 ? 2 : v)); }
 int Setting::getToolbarSize() { return featInt(L"toolbarSize", 1); }
 void Setting::setToolbarSize(int v)
@@ -1320,7 +1320,7 @@ void Setting::restoreFunctionOtherDefaults()
 	setHotkeyTip(false);
 	setRememberToolStyle(true);
 	setSilentCapture(false);
-	setCaptureToolbarAlign(0);
+	setCaptureToolbarAlign(1);
 	setPauseHotkeysFullscreen(false);
 }
 
@@ -1370,7 +1370,7 @@ bool Setting::functionOtherAtDefaults()
 {
 	return getFeatureTips() && !getHotkeyTip()
 		&& getRememberToolStyle()
-		&& !getSilentCapture() && getCaptureToolbarAlign() == 0
+		&& !getSilentCapture() && getCaptureToolbarAlign() == 1
 		&& !getPauseHotkeysFullscreen();
 }
 
