@@ -28,6 +28,7 @@
 #include "../History.h"
 #include "../Shape/ShapeBase.h"
 #include "../Shape/ShapeText.h"
+#include "../DebugLog.h"   // TEMP-LOG：穿透排查，定位完整行删除
 #include "../Shape/ShapeRect.h"
 #include "../Shape/ShapeHighlight.h"
 #include "../Tool/ToolbarTheme.h"
@@ -3409,6 +3410,12 @@ LRESULT WinCap::onHitTest(const POINT pos)
     // 白板的按点穿透由 demoBoardApplyPierce 直接切 WS_EX_TRANSPARENT：
     // 走到这里说明窗口这一帧是可交互的，正常接收点击。
     if (demoMode && demoBoardActive()) return HTCLIENT;
+    // TEMP-LOG：命中测试高频调用，只在结果变化时打一行
+    static int lastCapHit = -1;
+    if (lastCapHit != (int)HTTRANSPARENT) {
+        lastCapHit = (int)HTTRANSPARENT;
+        dbglog::line("[PIERCE] WinCap::onHitTest -> HTTRANSPARENT");
+    }
     return HTTRANSPARENT;
 }
 
@@ -4347,6 +4354,21 @@ void WinCap::updateMouseFx()
 		}
 	}
 
+	// TEMP-LOG：穿透态下每 500ms 探一次「光标这一点系统认为是谁的窗」。
+	// 返回底栏 / 遮罩的 hwnd 就说明穿透没生效（点击还会被它吃掉），返回别的程序的窗才算真穿透。
+	if (isMouseTransparent && haveCursor) {
+		static ULONGLONG lastProbe = 0;
+		if (now - lastProbe >= 500) {
+			lastProbe = now;
+			HWND under = WindowFromPoint(screenCur);
+			wchar_t cls[64]{};
+			if (under) GetClassNameW(under, cls, 64);
+			dbglog::line("[PIERCE] probe cursor=[%ld,%ld] under=%p cls=%ls cap=%p bar=%p",
+				(long)screenCur.x, (long)screenCur.y, under, cls, hwnd,
+				(capVideo && capVideo->toolHwnd()) ? capVideo->toolHwnd() : nullptr);
+		}
+	}
+
 	// 高亮/线条：渐隐画笔在手时让位（它本身就是一条跟随笔迹的线）
 	const bool lineAllowed = !(toolCap && toolCap->curId == L"laser");
 	if (updateTrailFx(screenCur, haveCursor, trailMode, lineAllowed, nowMs)) dirty = true;
@@ -4993,7 +5015,13 @@ void WinCap::beginVideoCapture()
 	}
 	if (capVideo) capVideo->setCursorZoom(1.f);
 	// 「录屏默认开启鼠标穿透」：开录即穿；录制中可用 ` 或工具条按钮临时开关
-	if (Setting::get()->getRecordDefaultPierce()) setMouseTransparent(true);
+	{
+		// TEMP-LOG
+		const bool defPierce = Setting::get()->getRecordDefaultPierce();
+		dbglog::line("[PIERCE] beginVideoCapture defaultPierce=%d toolHwnd=%p stage=%d",
+			(int)defPierce, (capVideo && capVideo->toolHwnd()) ? capVideo->toolHwnd() : nullptr, (int)stage);
+		if (defPierce) setMouseTransparent(true);
+	}
 	// 默认不穿透，便于边录边标；穿透按钮后续再开
 	refresh();
 }
@@ -5051,6 +5079,9 @@ void WinCap::startVideo()
     // 录制时焦点通常在被录的程序上，而「开始/暂停录制」是同一条命令键 —— 若只挂"开录之后"，
     // 用该键开始录制这一步永远无法命中（键位那时尚未上钩子）。会话结束时统一撤销（见 dtor）。
     syncGlobalCommandKeys(CommandKeys::SurfaceRecord);
+    // TEMP-LOG
+    dbglog::line("[PIERCE] startVideo begin: defaultPierce=%d hideToolbar=%d",
+        (int)Setting::get()->getRecordDefaultPierce(), (int)Setting::get()->getHideToolbarInRecord());
 }
 
 void WinCap::startMp4(bool useSpeaker, bool useMic)
@@ -5144,6 +5175,10 @@ void WinCap::setMouseTransparent(bool transparent)
 {
     isMouseTransparent = transparent;
     if (!hwnd) return;
+    // TEMP-LOG
+    dbglog::line("[PIERCE] WinCap::setMouseTransparent(%d) hwnd=%p stage=%d demo=%d capVideo=%d bar=%p",
+        (int)transparent, hwnd, (int)stage, (int)demoMode, capVideo ? 1 : 0,
+        (capVideo && capVideo->toolHwnd()) ? capVideo->toolHwnd() : nullptr);
     // 穿透 = 把键盘也交还给下层应用：ESC 不再由本软件全局持有，否则用户在别的
     // 程序里按 Esc（关对话框/取消输入）会把正在进行的录屏关掉。
     // 「开始/暂停录制」「鼠标穿透」这些临时全局键走低级钩子，不受这里影响。
@@ -5183,6 +5218,10 @@ void WinCap::setMouseTransparent(bool transparent)
     SetWindowLongPtr(hwnd, GWL_EXSTYLE, exStyle);
     SetWindowPos(hwnd, nullptr, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
     if (capVideo) capVideo->syncPierceBtn(transparent);
+    // TEMP-LOG：主窗与底栏最终的扩展样式（0x80000=LAYERED 0x20=TRANSPARENT）
+    dbglog::line("[PIERCE]   after: cap ex=0x%08X bar ex=0x%08X",
+        (unsigned)GetWindowLongPtr(hwnd, GWL_EXSTYLE),
+        (capVideo && capVideo->toolHwnd()) ? (unsigned)GetWindowLongPtr(capVideo->toolHwnd(), GWL_EXSTYLE) : 0u);
 }
 
 // 白板按点穿透：光标当前没落在背景上时才让窗口整窗穿透。

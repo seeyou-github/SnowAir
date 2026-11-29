@@ -13,6 +13,7 @@
 #include "ToolbarTheme.h"
 #include "ToolbarStore.h"
 #include "../Setting.h"
+#include "../DebugLog.h"   // TEMP-LOG：穿透排查，定位完整行删除
 
 namespace {
 	// 录屏栏运行时 id ↔ 设置页（ToolbarStore kind=1）id：设置页里穿透/录制/音频/麦克风/
@@ -558,6 +559,10 @@ void ToolVideo::syncPierce(bool on)
 	applyToggleStyle(btnPierce, pierceOn);
 	// 鼠标穿透必须同步到悬浮底栏：它是独立顶层窗，全屏遮罩加 WS_EX_TRANSPARENT
 	// 并不会让它跟着穿透，录屏时底栏仍会挡住鼠标点击。
+	// TEMP-LOG
+	dbglog::line("[PIERCE] syncPierce(on=%d) hwnd=%p pierceOn=%d rec=%d demo=%d piercedNow=%d",
+		(int)on, hwnd, (int)pierceOn, (int)isRecording, win ? (int)win->isDemoMode() : -1,
+		(int)piercedNow());
 	applyPierceStyle(piercedNow());
 }
 
@@ -572,8 +577,12 @@ void ToolVideo::applyPierceStyle(bool on)
 {
 	if (!hwnd) return;
 	LONG_PTR ex = GetWindowLongPtr(hwnd, GWL_EXSTYLE);
+	const LONG_PTR exBefore = ex;
 	const bool now = (ex & WS_EX_TRANSPARENT) != 0;
-	if (now == on) return;
+	if (now == on) {
+		dbglog::line("[PIERCE] applyPierceStyle(on=%d) nochange ex=0x%08X", (int)on, (unsigned)exBefore);
+		return;
+	}
 	if (on) {
 		ex |= WS_EX_LAYERED | WS_EX_TRANSPARENT;
 		if (GetCapture() == hwnd) ReleaseCapture();
@@ -585,9 +594,18 @@ void ToolVideo::applyPierceStyle(bool on)
 	// 先写扩展样式，再设分层属性：SetLayeredWindowAttributes 只认已经是 WS_EX_LAYERED 的窗口，
 	// 顺序反了会静默失败，窗口就成了"分层但没属性"的样子（合成器当它全透明）。
 	SetWindowLongPtr(hwnd, GWL_EXSTYLE, ex);
-	if (on) SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA);
+	BOOL lwaOk = TRUE;
+	DWORD lwaErr = 0;
+	if (on) {
+		lwaOk = SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA);
+		if (!lwaOk) lwaErr = GetLastError();
+	}
 	SetWindowPos(hwnd, nullptr, 0, 0, 0, 0,
 		SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+	// TEMP-LOG
+	dbglog::line("[PIERCE] applyPierceStyle(on=%d) hwnd=%p ex 0x%08X -> 0x%08X LWA=%d err=%lu visible=%d rect=[%d,%d %dx%d]",
+		(int)on, hwnd, (unsigned)exBefore, (unsigned)GetWindowLongPtr(hwnd, GWL_EXSTYLE),
+		(int)lwaOk, lwaErr, (int)IsWindowVisible(hwnd), x, y, (int)w, (int)h);
 }
 
 LRESULT ToolVideo::onHitTest(const POINT pos)
@@ -595,8 +613,17 @@ LRESULT ToolVideo::onHitTest(const POINT pos)
 	// 穿透中整窗让开鼠标。只靠扩展样式不保险（Composition 窗口上命中测试未必跳过它），
 	// 这里再补一条：HTTRANSPARENT 把这一下交给同线程的下层窗口（录屏遮罩，它同样穿透），
 	// 最终落到被录的程序上 —— 与 SelectionChrome 的做法一致。
-	if (piercedNow()) return HTTRANSPARENT;
-	return ToolbarWindow::onHitTest(pos);
+	const bool pierced = piercedNow();
+	const LRESULT ret = pierced ? HTTRANSPARENT : ToolbarWindow::onHitTest(pos);
+	// TEMP-LOG：命中测试每帧都在跑，只在结果变化时打一行
+	static LRESULT lastHit = -1;
+	if (ret != lastHit) {
+		lastHit = ret;
+		dbglog::line("[PIERCE] ToolVideo::onHitTest -> %s (pierced=%d) pos=[%ld,%ld]",
+			ret == HTTRANSPARENT ? "HTTRANSPARENT" : "HTCLIENT/other", (int)pierced,
+			(long)pos.x, (long)pos.y);
+	}
+	return ret;
 }
 
 void ToolVideo::startRecord()
@@ -617,6 +644,9 @@ void ToolVideo::startRecord()
 	else win->startGif();
 	// 开录后再同步一次穿透状态：设置里关掉「默认穿透」、开录前自己点开穿透钮时，
 	// beginVideoCapture 不会再切一次，底栏得按录制的实际状态（win->mouseTransparent()）跟上
+	// TEMP-LOG
+	dbglog::line("[PIERCE] startRecord selectIndex=%d win.mouseTransparent=%d",
+		selectIndex, (int)win->mouseTransparent());
 	syncPierce(win->mouseTransparent());
 }
 
