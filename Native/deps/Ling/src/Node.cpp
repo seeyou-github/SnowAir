@@ -1,6 +1,7 @@
 ﻿#include "pch.h"
 #include "../include/WinBase.h"
 #include "../include/Node.h"
+#include "../include/ScrollerBox.h"
 
 namespace Ling {
 
@@ -63,6 +64,17 @@ namespace Ling {
 	}
 	bool Node::isPosIn(POINT pos)
 	{
+		// 入参是窗口客户区物理坐标（鼠标事件原样给出）。ScrollerBox 滚动只平移
+		// content 的视觉偏移，节点 x/y 仍是未滚动坐标（见 ARCHITECTURE.md）。
+		// 所以沿 parent 链把祖先滚动量加回来，换算到节点所在的「未滚动内容坐标系」
+		// 再比较。否则滚动一屏后，命中位置会整体偏移若干个行高 —— 表现为点这一行的
+		// 开关却拨动了上面那一行（右键菜单页的开关尤其明显）。
+		// mouseLeave 用 INT_MAX 当哨兵，先剔除，避免加滚动量后 LONG 溢出回绕。
+		if (pos.x == INT_MAX || pos.y == INT_MAX) return false;
+		for (auto* p = parent; p; p = p->parent) {
+			if (auto* sb = dynamic_cast<Ling::ScrollerBox*>(p))
+				pos.y += (LONG)sb->getScrollY();
+		}
 		if (pos.x > x && pos.x<x + w && pos.y>y && pos.y < y + h) {
 			return true;
 		}
