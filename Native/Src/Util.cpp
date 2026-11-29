@@ -625,13 +625,48 @@ std::vector<BYTE> Util::captureScreen(const int x, const int y, const int w, con
 {
 	std::vector<BYTE> data;
 	if (w <= 0 || h <= 0) return data;
+	// 任何一步失败都返回空：调用方现有的 empty()/size() 判断会自然走失败分支。
+	// 以前不检查返回值，失败时返回一块全 0 的非空缓冲，看起来像"截到了一张黑图"。
 	HDC hScreen = GetDC(nullptr);
+	if (!hScreen) return data;
 	HDC hDC = CreateCompatibleDC(hScreen);
+	if (!hDC) {
+		ReleaseDC(nullptr, hScreen);
+		return data;
+	}
 	HBITMAP hBitmap = CreateCompatibleBitmap(hScreen, w, h);
-	auto oldObj = SelectObject(hDC, hBitmap);
-	BitBlt(hDC, 0, 0, w, h, hScreen, x, y, SRCCOPY);
+	if (!hBitmap) {
+		DeleteDC(hDC);
+		ReleaseDC(nullptr, hScreen);
+		return data;
+	}
+	auto cleanup = [&]() {
+		if (hBitmap) { DeleteObject(hBitmap); hBitmap = nullptr; }
+		if (hDC) { DeleteDC(hDC); hDC = nullptr; }
+		if (hScreen) { ReleaseDC(nullptr, hScreen); hScreen = nullptr; }
+	};
+	HGDIOBJ oldObj = SelectObject(hDC, hBitmap);
+	if (!oldObj || oldObj == HGDI_ERROR) {
+		cleanup();
+		return data;
+	}
+	const BOOL blt = BitBlt(hDC, 0, 0, w, h, hScreen, x, y, SRCCOPY);
 	ReleaseDC(nullptr, hScreen);
-	data.resize((size_t)w * 4 * h);
+	hScreen = nullptr;
+	// GetDIBits 要求位图没有被选进任何 DC：取像素前先把原对象选回去
+	SelectObject(hDC, oldObj);
+	if (!blt) {
+		cleanup();
+		return data;
+	}
+	// 尺寸换算先做溢出检查：异常参数不该把 w*h*4 算成回绕后的小值，
+	// 否则 resize 出来的缓冲区装不下 GetDIBits 的整帧数据
+	const size_t need = (size_t)w * 4u * (size_t)h;
+	if (need / 4u / (size_t)h != (size_t)w) {
+		cleanup();
+		return data;
+	}
+	data.resize(need);
 	BITMAPINFO bmi{};
 	bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
 	bmi.bmiHeader.biWidth = w;
@@ -640,10 +675,9 @@ std::vector<BYTE> Util::captureScreen(const int x, const int y, const int w, con
 	bmi.bmiHeader.biPlanes = 1;
 	bmi.bmiHeader.biBitCount = 32;
 	bmi.bmiHeader.biCompression = BI_RGB;
-	GetDIBits(hDC, hBitmap, 0, h, data.data(), &bmi, DIB_RGB_COLORS);
-	SelectObject(hDC, oldObj);
-	DeleteDC(hDC);
-	DeleteObject(hBitmap);
+	const int lines = GetDIBits(hDC, hBitmap, 0, h, data.data(), &bmi, DIB_RGB_COLORS);
+	cleanup();
+	if (lines != h) data.clear();
 	return data;
 }
 

@@ -2,6 +2,8 @@
 #include <include/Ling.h>
 #include <filesystem>
 #include <functional>
+#include <utility>
+#include <vector>
 #include <winrt/Windows.Data.Json.h>
 using namespace winrt::Windows::Data::Json;
 
@@ -125,6 +127,9 @@ public:
 	void setPauseHotkeysFullscreen(bool on);
 	// 由全屏检测驱动：暂时摘掉 / 重新装回全部全局热键（幂等）
 	void setHotkeysSuppressed(bool on);
+	// 事件驱动重试：只对仍落在兜底钩子上的键再试一次 RegisterHotKey。
+	// 由前台切换 / 截图会话结束等事件调用（见 App 的全屏监听与 WinCap::onClosed）。
+	void retryHotkeys();
 	bool getPinAutoOcr();
 	void setPinAutoOcr(bool on);
 	bool getPinAutoFit();
@@ -309,10 +314,8 @@ private:
 	void applyHotkeys();
 	// 执行一条全局热键的动作（id 取自 Setting.cpp 的 kHotkeys）
 	void runHotkeyAction(const std::wstring& id);
-	// 注册失败时的低频重试（一旦 RegisterHotKey 成功就摘掉钩子），由消息泵上的定时器驱动
-	static void CALLBACK onHotkeyRetry(HWND, UINT, UINT_PTR id, DWORD);
-	void startHotkeyRetry();
-	void stopHotkeyRetry();
+	// 仍落在兜底钩子上的键（id + chord）：retryHotkeys 只重试这些
+	std::vector<std::pair<std::wstring, std::wstring>> hotkeyFallbacks_;
 	JsonObject featuresObj();
 	JsonObject getToolObj(const std::wstring& tool);
 	std::filesystem::path initDataPath();
@@ -320,6 +323,12 @@ private:
 	std::filesystem::path initCachePath();
 	std::filesystem::path resolveCachePath();
 	void save();
+	// 高频 UI 操作（滑条拖动 / 滚轮调透明度）用：合并成一次落盘。
+	// 非 UI 线程调用时直接同步保存，避免定时器跟着调用线程走丢。
+	void saveDeferred();
+	// 退出前把还没落盘的延迟保存立刻写掉
+	void flushDeferredSave();
+	static void CALLBACK onSaveDebounce(HWND, UINT, UINT_PTR id, DWORD);
 	// config.json 的兜底：读失败不覆盖、解析失败留现场并回退到上一份可用配置
 	void backupConfigFile();
 	bool restoreFromBackup();
@@ -331,6 +340,8 @@ private:
 	void setFeatBool(const wchar_t* key, bool v);
 	int featInt(const wchar_t* key, int def);
 	void setFeatInt(const wchar_t* key, int v);
+	// 同 setFeatInt，但走 400ms 防抖落盘：给滑条拖动这类高频 UI 用
+	void setFeatIntDeferred(const wchar_t* key, int v);
 	std::wstring featStr(const wchar_t* key, const wchar_t* def);
 	void setFeatStr(const wchar_t* key, const std::wstring& v);
 	JsonArray featArray(const wchar_t* key);
@@ -346,8 +357,9 @@ private:
 	bool configSaveWarned{ false };
 	// config.json 这一次没读出来：本次会话只读不写，别拿默认值把用户的文件覆盖掉
 	bool configReadOnly{ false };
-	UINT_PTR hotkeyRetryTimer{ 0 };
-	int hotkeyRetryTick{ 0 };
+	// 延迟保存：只在 UI 线程上合并高频 setter
+	UINT_PTR saveDebounceTimer{ 0 };
+	DWORD uiThreadId{ 0 };
 	// 全屏窗口检测把全局热键临时摘掉了（退出全屏后自动恢复）
 	bool hotkeysSuppressed_{ false };
 };

@@ -399,6 +399,21 @@ bool readStaging(DxgiSession& s, std::vector<BYTE>& dst, int dstW, int dstH, int
 		}
 		blank = !any;
 	}
+	else {
+		// SDR（BGRA8）同样要查：以前只查 HDR，SDR 下复制表面死掉时会直接把一整帧
+		// 全黑当正常画面返回。alpha 在桌面复制里不保证是 255，只看 RGB。
+		const int rowStep = (std::max)(1, s.height / 64);
+		const int colStep = (std::max)(1, s.width / 128);
+		bool any = false;
+		for (int y = 0; y < s.height && !any; y += rowStep) {
+			const BYTE* row = base + (size_t)y * map.RowPitch;
+			for (int x = 0; x < s.width; x += colStep) {
+				const BYTE* px = row + (size_t)x * 4;
+				if (px[0] || px[1] || px[2]) { any = true; break; }
+			}
+		}
+		blank = !any;
+	}
 
 	// 目标图里这块屏占的区域（桌面方向，即 desktopW/desktopH）
 	const int x0 = (std::max)(dstX, 0);
@@ -738,7 +753,21 @@ std::vector<BYTE> ScreenCapture::capture(int x, int y, int w, int h)
 std::vector<BYTE> ScreenCapture::captureOrGdi(int x, int y, int w, int h)
 {
 	auto data = capture(x, y, w, h);
-	if (data.empty()) data = Util::captureScreen(x, y, w, h);
+	if (!data.empty()) return data;
+	// GDI 兜底：显示器刚唤醒 / 切换 HDR / UAC 安全桌面刚退出时，BitBlt+GetDIBits
+	// 偶尔会"成功"返回一整帧全黑。重试几次（约 10ms 间隔），仍全黑就接受现状。
+	// 注意 GDI 的 alpha 恒为 0，只能按 RGB 判断。
+	constexpr int kBlackRetries = 4;
+	for (int attempt = 0; attempt < kBlackRetries; ++attempt) {
+		data = Util::captureScreen(x, y, w, h);
+		if (data.empty()) return data;
+		bool allBlack = true;
+		for (size_t i = 0; i + 3 < data.size(); i += 4) {
+			if (data[i] || data[i + 1] || data[i + 2]) { allBlack = false; break; }
+		}
+		if (!allBlack) return data;
+		if (attempt + 1 < kBlackRetries) Sleep(10);
+	}
 	return data;
 }
 

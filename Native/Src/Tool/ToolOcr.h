@@ -24,7 +24,7 @@ public:
 	// 贴图宿主注入：宿主的悬停控件（锁定/编辑/关闭）画在本浮层最上层。
 	// 浮层在贴图之上，两个独立窗口没法互相穿插，只能把控件镜像过来画。
 	void setChromePainter(std::function<void(ID2D1DeviceContext*)> fn) { chromePainter_ = std::move(fn); }
-	// 悬停轮询（浮层客户区坐标；不在贴图上时由宿主自己隐藏控件）
+	// 悬停回调（浮层客户区坐标；不在贴图上时由宿主自己隐藏控件）
 	void setChromeHover(std::function<void(POINT)> fn) { chromeHover_ = std::move(fn); }
 	// 控件命中 / 按下：返回 true 表示这次按下归控件，由宿主执行动作
 	void setChromeHitTest(std::function<bool(POINT)> hit, std::function<bool(POINT)> down)
@@ -70,6 +70,9 @@ public:
 	void repaintOverlay() { if (hwnd) refresh(); }
 	// 主动重绘本面板（提示条或文字改动后调用，不要依赖宿主那次 refresh 会包含本窗口）
 	void repaint() { if (hwnd) refresh(); }
+	// 宿主转发鼠标移动（宿主客户区坐标）：浮层是独立窗口，收不到落在宿主空白处的移动。
+	// pos.x == INT_MAX 表示鼠标离开了宿主窗口（Ling 的 mouseLeave 约定）。
+	void onHostMouseMove(POINT hostClient);
 protected:
 	// 覆盖矩形就是选区的精确物理尺寸：DPI 变了由本类按选区重贴，不套系统的建议矩形
 	bool keepGeometryOnDpiChange() const override { return true; }
@@ -98,8 +101,9 @@ private:
 	void toggleCompare();
 	// 对比浮窗打开时按钮显示选中态（主题强调色）
 	void refreshCompareBtnState();
-	// 悬停轮询：鼠标进入选区时显示右上角按钮，离开则隐藏
+	// 悬停状态更新：鼠标进入选区时显示右上角按钮，离开则隐藏
 	void updateButtonsHover();
+	void updateButtonsHoverAt(POINT screenPt, bool valid);
 	// —— 跨行选区（每行是独立控件，选中范围由本类统一算）——
 	struct SelPoint { int line{ -1 }; int index{ 0 }; };
 	SelPoint hitSelPoint(POINT client) const;
@@ -164,9 +168,6 @@ private:
 	Ling::Button* compareBtn{ nullptr };
 	bool buttonsShown_{ false };
 	std::unique_ptr<Tip> tip;
-	// 与其它窗口的定时器 id 错开（属性栏 0x5000 / 系统按键 0x5100）
-	static constexpr UINT kHoverTimerId{ 0x5200 };
-	static constexpr UINT kHoverPollMs{ 100 };
 	// 扫描线：每帧推进相位，一轮扫完的时长
 	static constexpr UINT kScanTimerId{ 0x5300 };
 	static constexpr UINT kScanTickMs{ 8 };

@@ -24,6 +24,7 @@
 #include "../Util.h"
 #include <imm.h>
 #include <d2d1effects.h>
+#include <unordered_set>
 #pragma comment(lib, "dxguid.lib")   // 荧光笔混合用的 CLSID_D2D1Crop / ColorMatrix
 #include <cstdio>
 
@@ -49,8 +50,17 @@ AnnotHost::AnnotHost()
 
 AnnotHost::~AnnotHost()
 {
+	// 效果对象持有设备引用：先放掉，否则 D2D::dispose 后设备仍被吊着
+	releaseBlendEffects();
 	// WinBase 析构不销毁 HWND：不 close 就析构会留下"幽灵窗"，WndProc 重入已释放对象
 	if (hwnd) { close(); hwnd = nullptr; }
+}
+
+void AnnotHost::releaseBlendEffects()
+{
+	hiBlendCrop_.Reset();
+	hiBlendMatrix_.Reset();
+	hiBlendDevice_ = nullptr;
 }
 
 void AnnotHost::ensureHistory()
@@ -1041,13 +1051,15 @@ void AnnotHost::paintShapes(ID2D1DeviceContext* ctx, bool withChrome)
 void AnnotHost::paintShapes(ID2D1DeviceContext* ctx, bool withChrome, bool skipEphemeral)
 {
 	if (!history) return;
-	// 每次重新绘制都重建混合效果：画布 ctx 可能来自每帧新建的离屏上下文，
-	// 缓存跨帧会留下已销毁上下文的效果对象
-	hiBlendCrop_.Reset();
-	hiBlendMatrix_.Reset();
-	hiBlendCtx_ = nullptr;
 	dropStaleEditingText();
 	pruneAnnotSelection();
+	// 存活集合先建一次：以前每个「线上文字」都去 history->shapes 里线性找宿主，
+	// 标注一多就是 O(n²)。这里 O(n) 建表、后续 O(1) 查询。
+	std::unordered_set<ShapeBase*> aliveShapes;
+	aliveShapes.reserve(history->shapes.size());
+	for (auto& shape : history->shapes) {
+		if (!shape->isUndo) aliveShapes.insert(shape.get());
+	}
 	std::vector<ShapeHighlight*> highlights;
 	for (auto& shape : history->shapes) {
 		if (shape->isUndo) continue;
@@ -1061,16 +1073,10 @@ void AnnotHost::paintShapes(ID2D1DeviceContext* ctx, bool withChrome, bool skipE
 		// 方向不跟：线上文字一律横排（见 ShapeText::setAttachPose）
 		if (auto* t = dynamic_cast<ShapeText*>(shape.get())) {
 			auto* host = t->attachTo;
-			bool alive = false;
-			if (host) {
-				for (auto& s : history->shapes) {
-					if (s.get() == host && !s->isUndo) { alive = true; break; }
-				}
-			}
-			if (!alive) {
+			if (host && !aliveShapes.contains(host)) {
 				t->attachTo = nullptr;
 			}
-			else {
+			else if (host) {
 				float mx = 0.f, my = 0.f;
 				bool ok = false;
 				if (auto* a = dynamic_cast<ShapeArrow*>(host)) { ok = a->shaftMidPoint(mx, my); }
@@ -1882,21 +1888,20 @@ bool AnnotHost::paintHighlighterBlend(ID2D1DeviceContext* ctx, const D2D1_POINT_
 	const float cb = std::ceil(std::min((float)bgSize.height, btm));
 	if (cr - cl < 1.f || cb - ct < 1.f) return false;
 
-	// 效果是设备级资源，用全局设备上下文创建一次（本次 paintShapes 内复用）；
-	// 画布 ctx 可能是每帧新建的离屏 target，绘制时仍用调用方的 ctx。
-	if (!hiBlendCrop_ || !hiBlendMatrix_ || hiBlendCtx_ != ctx) {
-		hiBlendCrop_.Reset();
-		hiBlendMatrix_.Reset();
-		hiBlendCtx_ = nullptr;
+	// 效果是设备级资源：只要设备没换就一直复用（以前按 ctx 判断，画布每帧新建
+	// 离屏上下文时会退化成每帧重建）。绘制仍用调用方的 ctx。
+	ID2D1Device* device = d2d->d2dDevice.Get();
+	if (!hiBlendCrop_ || !hiBlendMatrix_ || hiBlendDevice_ != device) {
+		releaseBlendEffects();
 		if (FAILED(d2d->deviceContext->CreateEffect(CLSID_D2D1Crop, hiBlendCrop_.GetAddressOf()))
 			|| !hiBlendCrop_) return false;
 		if (FAILED(d2d->deviceContext->CreateEffect(CLSID_D2D1ColorMatrix, hiBlendMatrix_.GetAddressOf()))
 			|| !hiBlendMatrix_) {
-			hiBlendCrop_.Reset();
+			releaseBlendEffects();
 			return false;
 		}
 		hiBlendMatrix_->SetInputEffect(0, hiBlendCrop_.Get());
-		hiBlendCtx_ = ctx;
+		hiBlendDevice_ = device;
 	}
 	hiBlendCrop_->SetInput(0, bg);
 	if (FAILED(hiBlendCrop_->SetValue(D2D1_CROP_PROP_RECT, D2D1::Vector4F(cl, ct, cr, cb)))) return false;

@@ -3,6 +3,7 @@
 #include "SystemOcr.h"
 #include "LwPpOcrEngine.h"
 #include "../Setting.h"
+#include "../App.h"
 
 #include <vector>
 
@@ -56,6 +57,8 @@ namespace {
 // 以及任何非法值都落进 else 分支，按 PP-OCRv6 偏好处理。
 OcrResult OcrService::recognize(int w, int h, const BYTE* bgra)
 {
+	// 重置 OCR 引擎的 5 分钟空闲回收倒计时（本函数可能跑在后台线程）
+	App::noteOcrActivity();
 	const auto prefer = static_cast<OcrEngineKind>(Setting::get()->getOcrEngine());
 	const std::vector<OcrEngineKind> order = engineOrder(prefer, LwPpOcrEngine::isInstalled());
 

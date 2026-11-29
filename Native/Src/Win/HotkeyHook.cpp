@@ -1,6 +1,7 @@
 #include "pch.h"
 #include "HotkeyHook.h"
 #include <atomic>
+#include <memory>
 
 namespace
 {
@@ -8,29 +9,42 @@ namespace
 	constexpr UINT kMsgFire{ WM_APP + 0x422 };
 	constexpr UINT kMsgCapture{ WM_APP + 0x423 };
 
-	// 钩子线程独占的可变状态（mods/key/按键边沿）。回调不放这里 —— 回调由 UI 线程持有，
-	// 避免钩子线程与 UI 线程同时碰同一个对象。
+	// 不可变绑定：只含键位信息。按键状态不在这里 —— 它是每个钩子线程私有的（见 BindingState），
+	// 这样 UI 线程整体换表时，还没退出的旧线程也不会读到被改写/清空的数据。
 	struct HookBinding
 	{
 		UINT mods{ 0 };
 		UINT key{ 0 };
-		bool keyDown{ false };    // 主键已按下：长按只触发一次
-		bool swallowUp{ false };  // 这一次抬起也需要消费
 		// 纯修饰键绑定：连续按两次才触发（不吞键，避免破坏 Ctrl+C 等组合）
 		bool doubleTap{ false };
+	};
+	using BindingTable = std::vector<HookBinding>;
+
+	// 钩子线程私有的按键状态，长度与它启动时那份表一致
+	struct BindingState
+	{
+		bool keyDown{ false };    // 主键已按下：长按只触发一次
+		bool swallowUp{ false };  // 这一次抬起也需要消费
 		bool tapArmed{ false };
 		ULONGLONG lastTap{ 0 };
 	};
 
-	HWND g_wnd{ nullptr };            // UI 线程上的隐藏窗口：钩子线程 Post 到这里，回调在 UI 线程跑
+	// UI 线程上的隐藏窗口：钩子线程 Post 到这里，回调在 UI 线程跑。
+	// 原子：钩子线程会读，UI 线程可能在旧线程还没退干净时就换/销毁它。
+	std::atomic<HWND> g_wnd{ nullptr };
 	HANDLE g_thread{ nullptr };
 	DWORD  g_tid{ 0 };
 	HANDLE g_ready{ nullptr };
-	// 下面这些只被钩子线程读写（setBindings/uninstall 在起停前后设置，天然有先后）
-	HHOOK g_hook{ nullptr };
-	bool g_hookOk{ false };
-	UINT g_liveMods{ 0 };             // 当前物理按下的修饰键
-	std::vector<HookBinding> g_bindings;
+	// 钩子句柄/安装结果：钩子线程写，UI 线程读（startHookThread 通过 g_ready 同步一次）
+	std::atomic<HHOOK> g_hook{ nullptr };
+	std::atomic<bool> g_hookOk{ false };
+	// 绑定表是不可变快照：UI 线程原子换新，钩子线程只读。
+	// 旧线程手里的 shared_ptr 保证它启动时那份表一直有效 —— 即使 uninstall 超时、它还没退出。
+	std::atomic<std::shared_ptr<const BindingTable>> g_bindings;
+	// 下面这些是钩子线程独占的：启动时从 g_bindings 取快照，之后不再看全局表
+	thread_local std::shared_ptr<const BindingTable> t_bindings;
+	thread_local std::vector<BindingState> t_state;
+	thread_local UINT t_liveMods{ 0 };   // 当前物理按下的修饰键
 	// 回调表：只在 UI 线程读（hookWndProc），setBindings 里一次性整体替换
 	std::vector<std::function<void()>> g_callbacks;
 	// 绑定换代号：换代前 Post 出去、换代后才到 UI 线程的旧 kMsgFire 一律丢弃
@@ -94,8 +108,7 @@ namespace
 	{
 		if (code != HC_ACTION) return CallNextHookEx(nullptr, code, wp, lp);
 		// 自己这一代已经作废（上一轮没退干净的钩子线程）：
-		// 先把自己卸掉再退出，绝不留着继续吞按键 —— 否则会出现「按键被吃掉、但什么动作都没有」，
-		// 而且它会拿新一轮的绑定表按旧索引派发，动作会串。
+		// 先把自己卸掉再退出，绝不留着继续吞按键 —— 否则会出现「按键被吃掉、但什么动作都没有」。
 		if (t_gen != g_generation.load(std::memory_order_relaxed)) {
 			PostThreadMessageW(GetCurrentThreadId(), WM_QUIT, 0, 0);
 			return CallNextHookEx(nullptr, code, wp, lp);
@@ -108,74 +121,81 @@ namespace
 		// 否则设置页等待按键时，该组合会在系统热键分发阶段被消费，设置窗口收不到 WM_KEYDOWN。
 		if (g_capturing.load(std::memory_order_relaxed)) {
 			if (const UINT bit = modBit(kb->vkCode)) {
-				if (up) g_liveMods &= ~bit; else g_liveMods |= bit;
+				if (up) t_liveMods &= ~bit; else t_liveMods |= bit;
 			}
 			// 修饰键状态必须随消息一起带过去：这些键被钩子吞掉后，UI 线程再查
 			// GetAsyncKeyState 已经查不到（物理按键的状态更新在钩子返回之后）。
 			// vk 放低 16 位，mods 放高 16 位。
-			if (g_wnd) PostMessageW(g_wnd, kMsgCapture,
-				(WPARAM)(normMod(kb->vkCode) | (g_liveMods << 16)), up ? 1 : 0);
+			const HWND wnd = g_wnd.load(std::memory_order_relaxed);
+			if (wnd) PostMessageW(wnd, kMsgCapture,
+				(WPARAM)(normMod(kb->vkCode) | (t_liveMods << 16)), up ? 1 : 0);
 			return 1;
 		}
+		const BindingTable& table = *t_bindings;
 		if (const UINT bit = modBit(kb->vkCode)) {
-			if (up) g_liveMods &= ~bit;
-			else g_liveMods |= bit;
+			if (up) t_liveMods &= ~bit;
+			else t_liveMods |= bit;
 			// 纯修饰键双击绑定：只观察，不吞键。任何普通键按下都会清掉"第一下"，
 			// 这样 Ctrl+C、Ctrl+V 这类组合不会误判成双击 Ctrl。
 			const unsigned gen = t_gen;
-			for (size_t i = 0; i < g_bindings.size(); ++i) {
-				auto& b = g_bindings[i];
+			for (size_t i = 0; i < table.size() && i < t_state.size(); ++i) {
+				const auto& b = table[i];
+				auto& st = t_state[i];
 				if (!b.doubleTap || b.mods != bit) continue;
-				if (up) { b.keyDown = false; continue; }
-				if (b.keyDown) continue;   // 长按重复
-				b.keyDown = true;
+				if (up) { st.keyDown = false; continue; }
+				if (st.keyDown) continue;   // 长按重复
+				st.keyDown = true;
 				const ULONGLONG now = GetTickCount64();
-				if (b.tapArmed && now - b.lastTap <= 450) {
-					b.tapArmed = false;
-					if (g_wnd && PostMessageW(g_wnd, kMsgFire, (WPARAM)i, (LPARAM)gen))
-						b.tapArmed = false;
+				if (st.tapArmed && now - st.lastTap <= 450) {
+					st.tapArmed = false;
+					const HWND wnd = g_wnd.load(std::memory_order_relaxed);
+					if (wnd && PostMessageW(wnd, kMsgFire, (WPARAM)i, (LPARAM)gen))
+						st.tapArmed = false;
 				}
 				else {
-					b.tapArmed = true;
-					b.lastTap = now;
+					st.tapArmed = true;
+					st.lastTap = now;
 				}
 			}
 			return CallNextHookEx(nullptr, code, wp, lp);
 		}
 		// 普通键打断"双击修饰键"的第一下
 		if (!up) {
-			for (auto& b : g_bindings) if (b.doubleTap) b.tapArmed = false;
+			for (size_t i = 0; i < table.size() && i < t_state.size(); ++i)
+				if (table[i].doubleTap) t_state[i].tapArmed = false;
 		}
 		// 代号取本线程装钩子那一刻的快照。读全局的话，一个没退干净的旧线程会冒充成
 		// 新一代去派发，动作就串了（按 F1 却去录音、按贴图却去截图）。
 		const unsigned gen = t_gen;
 		bool swallowed = false;
-		for (size_t i = 0; i < g_bindings.size(); ++i) {
-			auto& b = g_bindings[i];
+		for (size_t i = 0; i < table.size() && i < t_state.size(); ++i) {
+			const auto& b = table[i];
+			auto& st = t_state[i];
 			if (b.key != kb->vkCode) continue;
 			if (!up) {
 				// 按下：要求修饰键齐备
-				if ((g_liveMods & b.mods) != b.mods) continue;
+				if ((t_liveMods & b.mods) != b.mods) continue;
 				// 按住不放：这一次只吞掉重复，不再触发（长按一次只算一次）
-				if (b.keyDown) { swallowed = true; break; }
+				if (st.keyDown) { swallowed = true; break; }
 				// 没人接这一枪（消息窗已销毁 / 投递失败）：**别吞键**。
 				// 吞了就是"按了没反应、连前台程序都收不到"，比不触发更难查。
-				if (!g_wnd || !PostMessageW(g_wnd, kMsgFire, (WPARAM)i, (LPARAM)gen)) {
-					b.keyDown = false;
-					b.swallowUp = false;
+				const HWND wnd = g_wnd.load(std::memory_order_relaxed);
+				if (!wnd || !PostMessageW(wnd, kMsgFire, (WPARAM)i, (LPARAM)gen)) {
+					st.keyDown = false;
+					st.swallowUp = false;
 					break;
 				}
-				b.keyDown = true;
-				b.swallowUp = true;
+				st.keyDown = true;
+				st.swallowUp = true;
 				swallowed = true;
 			}
 			else {
-				// 抬起：只按主键匹配 —— 用户先松修饰键再松主键时，此刻 g_liveMods 已经变了，
+				// 抬起：只按主键匹配 —— 用户先松修饰键再松主键时，此刻 t_liveMods 已经变了，
 				// 再拿组合去匹配会匹配不到，于是"该吞的抬起"漏出去
-				if (!b.keyDown) continue;
-				b.keyDown = false;
-				if (b.swallowUp) {
-					b.swallowUp = false;
+				if (!st.keyDown) continue;
+				st.keyDown = false;
+				if (st.swallowUp) {
+					st.swallowUp = false;
 					swallowed = true;
 				}
 			}
@@ -189,11 +209,16 @@ namespace
 		// 先把消息队列建出来，PostThreadMessage(WM_QUIT) 才不会失败
 		MSG msg{};
 		PeekMessageW(&msg, nullptr, WM_USER, WM_USER, PM_NOREMOVE);
-		HHOOK hook = SetWindowsHookExW(WH_KEYBOARD_LL, hookProc, GetModuleHandleW(nullptr), 0);
-		g_hook = hook;
-		g_hookOk = hook != nullptr;
-		// 本线程装的是哪一代：之后它 Post 的每一条 kMsgFire 都带这个代号
+		// 先备好本线程的绑定快照和按键状态，再装钩子：SetWindowsHookEx 一返回，
+		// 别的线程的按键就可能回调进来，那时 t_bindings 必须已经可用。
 		t_gen = g_generation.load(std::memory_order_relaxed);
+		t_bindings = g_bindings.load();
+		if (!t_bindings) t_bindings = std::make_shared<const BindingTable>();
+		t_state.assign(t_bindings->size(), BindingState{});
+		t_liveMods = 0;
+		HHOOK hook = SetWindowsHookExW(WH_KEYBOARD_LL, hookProc, GetModuleHandleW(nullptr), 0);
+		g_hook.store(hook);
+		g_hookOk.store(hook != nullptr);
 		if (g_ready) SetEvent(g_ready);
 		if (!hook) return 0;
 		while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
@@ -205,7 +230,10 @@ namespace
 		// 它会把新一轮的钩子一并拆除 —— 表现为热键突然全部失效，且 g_thread 仍然存在，
 		// 再也不会重装。现在只卸载自身安装的钩子，不会影响其他钩子。
 		UnhookWindowsHookEx(hook);
-		if (g_hook == hook) g_hook = nullptr;
+		// 只清"自己还是当前钩子"时的句柄。这里不碰 g_hookOk：本线程退出可能正是因为
+		// 新一代已经在装钩子（uninstall 已清掉状态），再写会把新钩子的成功状态抹掉。
+		HHOOK expected = hook;
+		g_hook.compare_exchange_strong(expected, nullptr);
 		return 0;
 	}
 
@@ -250,7 +278,7 @@ namespace
 
 	bool ensureWindow()
 	{
-		if (g_wnd) return true;
+		if (g_wnd.load(std::memory_order_relaxed)) return true;
 		static bool registered = false;
 		if (!registered) {
 			WNDCLASSEXW wc{ sizeof(wc) };
@@ -260,9 +288,10 @@ namespace
 			registered = RegisterClassExW(&wc) != 0 || GetLastError() == ERROR_CLASS_ALREADY_EXISTS;
 			if (!registered) return false;
 		}
-		g_wnd = CreateWindowExW(0, kHookClass, L"", 0, 0, 0, 0, 0,
+		const HWND wnd = CreateWindowExW(0, kHookClass, L"", 0, 0, 0, 0, 0,
 			HWND_MESSAGE, nullptr, GetModuleHandleW(nullptr), nullptr);
-		return g_wnd != nullptr;
+		g_wnd.store(wnd, std::memory_order_relaxed);
+		return wnd != nullptr;
 	}
 	// 主绑定（全局热键那侧给的）与会话临时绑定：只在 UI 线程读写。
 	// uninstall() 只清"已装进钩子的"那份，这两份列表要留着，好在下一次 installMerged() 里合并。
@@ -272,7 +301,7 @@ namespace
 	// 起钩子线程（已起则直接返回）；返回钩子是否真的装上
 	bool startHookThread()
 	{
-		if (g_thread) return g_hookOk;
+		if (g_thread) return g_hookOk.load();
 		if (!ensureWindow()) return false;
 		g_ready = CreateEventW(nullptr, TRUE, FALSE, nullptr);
 		g_thread = CreateThread(nullptr, 0, hookThread, nullptr, 0, &g_tid);
@@ -285,13 +314,13 @@ namespace
 			CloseHandle(g_ready);
 			g_ready = nullptr;
 		}
-		return g_hookOk;
+		return g_hookOk.load();
 	}
 
 	void installMerged()
 	{
 		HotkeyHook::uninstall();
-		std::vector<HookBinding> parsed;
+		auto parsed = std::make_shared<BindingTable>();
 		std::vector<std::function<void()>> callbacks;
 		auto add = [&](const std::vector<HotkeyHook::Binding>& src) {
 			for (const auto& b : src) {
@@ -299,23 +328,22 @@ namespace
 				if (!parseChord(b.chord, hb.mods, hb.key)) continue;
 				hb.doubleTap = hb.key == 0
 					&& (hb.mods == MOD_CONTROL || hb.mods == MOD_ALT || hb.mods == MOD_SHIFT);
-				parsed.push_back(hb);
+				parsed->push_back(hb);
 				callbacks.push_back(b.onFire);
 			}
 		};
 		// 会话绑定在前：录屏时的 F1 必须先归"开始/暂停录制"，不能被全局热键的"区域截图"截走
 		add(g_session);
 		add(g_main);
-		if (parsed.empty()) return;
+		if (parsed->empty()) return;
 
-		g_liveMods = 0;
 		// 先换代、再换表：这时若上一轮的钩子线程还活着，它下一次按键就会看到代号不符、
-		// 自己卸钩退出；否则它可能正按旧索引读这张表，读到一半被换掉（UB）。
+		// 自己卸钩退出。它启动时拿到的旧表由 shared_ptr 保活，这里整体换新不会影响它。
 		g_generation.fetch_add(1, std::memory_order_relaxed);
-		g_bindings = std::move(parsed);
+		g_bindings.store(std::move(parsed));
 		g_callbacks = std::move(callbacks);
 
-		// 钩子未安装成功：不留"看似已安装但无效"的状态（重试定时器仍在运行，会继续尝试 RegisterHotKey）
+		// 钩子未安装成功：不留"看似已安装但无效"的状态
 		if (!startHookThread()) HotkeyHook::uninstall();
 	}
 }
@@ -347,19 +375,24 @@ namespace HotkeyHook
 			g_thread = nullptr;
 			g_tid = 0;
 		}
-		// 换代：把还压在消息队列里的旧 kMsgFire 全部作废
+		// 线程没能按时退出时它还会挂着旧钩子（下个按键会自己卸掉），这里先把"已安装"
+		// 状态清掉：否则 retryHotkeys 会误以为钩子仍在工作，再也不重建。
+		g_hookOk.store(false);
+		// 换代：把还压在消息队列里的旧 kMsgFire 全部作废。
+		// 表整体置空即可：万一旧线程还没退出，它手里是启动时那份 shared_ptr 快照，
+		// 这里清空/换新都不会动到它正在读的数据。
 		g_generation.fetch_add(1, std::memory_order_relaxed);
-		g_bindings.clear();
+		g_bindings.store(nullptr);
 		g_callbacks.clear();
-		if (g_wnd) {
-			DestroyWindow(g_wnd);
-			g_wnd = nullptr;
+		if (const HWND wnd = g_wnd.load(std::memory_order_relaxed)) {
+			DestroyWindow(wnd);
+			g_wnd.store(nullptr, std::memory_order_relaxed);
 		}
 	}
 
 	bool installed()
 	{
-		return g_thread != nullptr;
+		return g_thread != nullptr && g_hookOk.load();
 	}
 
 	void beginCapture(CaptureCallback cb)
@@ -369,7 +402,6 @@ namespace HotkeyHook
 		g_capturing.store(true, std::memory_order_relaxed);
 		// 录制开始时全局热键刚被 suspendShortcutKeys() 摘掉，钩子线程通常停着，这里重新拉起；
 		// 如果已有常驻绑定在兜底，直接复用同一条钩子（它一直在跟踪键状态，不能清零）。
-		if (!g_thread) g_liveMods = 0;
 		if (!startHookThread()) {
 			g_capturing.store(false, std::memory_order_relaxed);
 			g_captureCb = nullptr;
@@ -383,7 +415,8 @@ namespace HotkeyHook
 		g_captureGen.fetch_add(1, std::memory_order_relaxed);
 		g_captureCb = nullptr;
 		// 没有常驻绑定就把临时钩子线程一并收掉；有绑定则留着（录制结束后马上会重装）
-		if (g_thread && g_bindings.empty()) uninstall();
+		auto table = g_bindings.load();
+		if (g_thread && (!table || table->empty())) uninstall();
 	}
 
 	bool capturing()

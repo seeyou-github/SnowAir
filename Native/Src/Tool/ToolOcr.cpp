@@ -701,6 +701,8 @@ ToolOcr::ToolOcr(Ling::WinBase* host, OcrResult result, bool translateMode,
 		applySelection();
 	});
 	onMouseMove.add([this](POINT pos) {
+		// 光标在本浮层上（文字块/按钮）时也要刷新悬停态；以前靠 100ms 轮询兜底
+		updateButtonsHover();
 		if (!selDragging_) return;
 		const SelPoint sp = hitSelPoint(pos);
 		if (sp.line < 0) return;
@@ -786,10 +788,10 @@ ToolOcr::ToolOcr(Ling::WinBase* host, OcrResult result, bool translateMode,
 		rebuildEditors();
 		refresh();
 	});
-	// 右上角按钮的显示/隐藏靠轮询：面板除文字块外全穿透，空白处的悬停事件收不到
+	// 右上角按钮的显示/隐藏由鼠标移动驱动：本窗口的 onMouseMove + 宿主转发
+	// （见 onHostMouseMove）。以前是 100ms 轮询，空闲时也一直醒着。
 	onTimer.add([this](UINT id) {
-		if (id == kHoverTimerId) updateButtonsHover();
-		else if (id == kScanTimerId) {
+		if (id == kScanTimerId) {
 			// 推进扫描线相位：一轮 kScanSweepMs 扫到底，然后从头再来
 			scanPhase_ += (float)kScanTickMs / kScanSweepMs;
 			if (scanPhase_ >= 1.f) scanPhase_ -= 1.f;
@@ -810,7 +812,6 @@ ToolOcr::~ToolOcr()
 {
 	// WinBase 的析构不销毁 HWND：不先 close 就 reset，窗口会变成"幽灵窗"，
 	// 其 WndProc 仍指向已释放的对象 —— 鼠标划过即重入已释放内存，反复开关几次就闪退。
-	if (hwnd) killTimer(kHoverTimerId);
 	if (hwnd) killTimer(kScanTimerId);
 	if (scanLineOn_) timeEndPeriod(1);   // 关窗前还在扫：把提高过的定时器节拍还回去
 	if (hwnd) { close(); hwnd = nullptr; }
@@ -870,9 +871,7 @@ void ToolOcr::onCreated()
 		tip->bind(copyBtn, Lang::get(L"ocr.copy"));
 		tip->bind(compareBtn, Lang::get(L"ocr.compare"));
 	}
-	// 两种宿主都用同一个轮询：贴图模式在浮层里收不到贴图的鼠标事件，
-	// 靠它把光标位置转给宿主更新控件悬停态（见 updateButtonsHover）。
-	setTimer(kHoverPollMs, kHoverTimerId);
+	// 悬停态不再轮询：由宿主转发鼠标移动（WinCap/WinPin::onMove → onHostMouseMove）
 
 	bannerNode = body->makeChild<Ling::Node>();
 	bannerNode->setPositionType(Ling::Position::Absolute);
@@ -898,22 +897,45 @@ void ToolOcr::onCreated()
 	show();
 }
 
+void ToolOcr::onHostMouseMove(POINT hostClient)
+{
+	if (!hwnd || !host || !host->hwnd) return;
+	POINT screenPt = hostClient;
+	if (hostClient.x == INT_MAX || hostClient.y == INT_MAX) {
+		updateButtonsHoverAt(screenPt, false);
+		return;
+	}
+	ClientToScreen(host->hwnd, &screenPt);
+	updateButtonsHoverAt(screenPt, true);
+}
+
 void ToolOcr::updateButtonsHover()
 {
+	POINT pt{};
+	GetCursorPos(&pt);
+	updateButtonsHoverAt(pt, true);
+}
+
+void ToolOcr::updateButtonsHoverAt(POINT screenPt, bool valid)
+{
+	// 宿主用 INT_MAX 哨兵表示"鼠标离开了宿主窗口"，但那不代表真的离开了选区
+	//（例如光标移到了覆盖在上面的本浮层/按钮上）。以真实光标位置为准再判一次。
+	if (!valid) {
+		if (!GetCursorPos(&screenPt)) return;
+		valid = true;
+	}
 	if (pinOverlay_) {
-		// 贴图模式：把光标（换算成宿主客户区坐标）交给宿主，由宿主决定控件显隐与高亮
+		// 贴图模式：把光标（换算成浮层客户区坐标）交给宿主，由宿主决定控件显隐与高亮
 		if (!hwnd || !chromeHover_) return;
-		POINT pt{};
-		GetCursorPos(&pt);
+		POINT pt = screenPt;
 		ScreenToClient(hwnd, &pt);
 		chromeHover_(pt);
 		return;
 	}
 	if (!hwnd || !copyBtn) return;
-	POINT pt{};
-	GetCursorPos(&pt);
 	// 面板窗口 == 选区矩形：光标落在窗口内就算"悬停在框选范围内"
-	const bool in = pt.x >= x && pt.x < x + (int)w && pt.y >= y && pt.y < y + (int)h;
+	const bool in = valid && screenPt.x >= x && screenPt.x < x + (int)w
+		&& screenPt.y >= y && screenPt.y < y + (int)h;
 	if (in == buttonsShown_) return;
 	buttonsShown_ = in;
 	if (in) {
@@ -2217,6 +2239,9 @@ void ToolOcr::syncToMask(const D2D1_RECT_F& maskRect, int hostX, int hostY)
 	// 字号和坐标都是按 dpi 换算的：dpi 变了（换屏 / 改缩放）必须重排。
 	// dpi 的变化就发生在上面的 setPosition 里，所以放在这里判断。
 	if (sizeChanged || std::fabs(dpi - builtDpi_) > 0.001f) rebuildEditors();
+	// 面板刚摆好时按真实光标位置补一次悬停态：以前靠 100ms 轮询，现在只有鼠标移动
+	// 才会更新 —— 用户点开面板后不动鼠标，右上角按钮就一直不出现。
+	updateButtonsHover();
 }
 
 // 把面板重新贴回选区。跨屏缩放不同时，系统会在 WM_DPICHANGED 后按「建议矩形」改窗口尺寸，

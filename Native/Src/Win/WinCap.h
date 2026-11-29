@@ -311,6 +311,14 @@ private:
 	std::unique_ptr<ToolOcr> toolOcr;
 	std::unique_ptr<ToolQrcode> toolQrcode;
 	std::unique_ptr<SelectionChrome> chrome_;
+	// 独立选框层上一帧画的内容签名：只有它变了（或鼠标特效在动）才重画那个窗口
+	D2D1_RECT_F chromeSigRect_{};
+	bool chromeSigLabel_{ false };
+	bool chromeSigValid_{ false };
+	// 上一帧鼠标特效是否活跃：特效刚结束时要再刷一帧，否则最后一道轨迹/波纹会冻在屏幕上
+	bool chromeFxWasActive_{ false };
+	// OCR 浮层的标注镜像上一帧有没有内容：没有标注时不必每帧再刷一遍整个浮层窗口
+	bool ocrMirrorHadShapes_{ false };
 	Ling::Canvas* canvas{ nullptr };
 	POINT pixPos{}, pixFocus{};
 	// 取景放大镜的唯一缩放来源：取样点所在显示器。setPixPosAt 写入，paintPix 复用，

@@ -586,3 +586,12 @@ void LwPpOcrEngine::release()
 	std::lock_guard<std::mutex> lock(g_mtx);
 	freeEngineLocked();
 }
+
+bool LwPpOcrEngine::releaseIfIdle()
+{
+	// try_lock：识别正在跑（可能几百毫秒）就直接放弃，由空闲定时器稍后再试
+	std::unique_lock<std::mutex> lock(g_mtx, std::try_to_lock);
+	if (!lock.owns_lock()) return false;
+	freeEngineLocked();
+	return true;
+}

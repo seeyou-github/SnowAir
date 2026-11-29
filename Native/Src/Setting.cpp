@@ -60,17 +60,12 @@ namespace {
         if (type == L"ocr_translate") return L"F3";
         return L"";
     }
-    constexpr UINT_PTR kHotkeyRetryTimerId{ 0x5A18 };
-    // 兜底模式下的自动恢复周期：只要仍有热键落在钩子上，就按该间隔重新执行一遍
-    // 「注册 + 重装钩子」流程。该流程不设重试次数上限，原因是：钩子会被系统静默摘除（回调超时），
-    // 也可能被其他程序后安装的热键抢占；一旦放弃重试，这些热键将长期失效，
-    // 只能通过重启程序或开关一次截图会话来恢复。
-    constexpr UINT kHotkeyRetryMs{ 30000 };
+    // 高频 setter 的延迟保存间隔：滑块拖动时合并成一次落盘
+    constexpr UINT kSaveDebounceMs{ 400 };
     // 配置文件的默认内容。空文件、坏 JSON、缺键都拿它兜底，所以这里列出的每一项
     // 都是代码里会直接按名字取的（见 getLang / getAutoStart）。
     // 全局热键**不在这里**给默认值 —— 键位统一由 getShortcutKey 的内置默认表决定（defaultShortcutOf）
     constexpr std::wstring_view defaultConfig{ LR"""({"common":{"autoStart":false}})""" };
-
 }
 
 
@@ -313,6 +308,8 @@ void Setting::init()
 {
     auto ptr = new Setting();
     setting.reset(ptr);
+    // 延迟保存只在 UI 线程上合并；后台线程调用时直接同步写
+    setting->uiThreadId = GetCurrentThreadId();
     // 旧配置的顶层节可能不是对象；进入业务代码前统一归一化。
     setting->normalizeConfigSections();
     // 缓存目录允许用户自定义（文件输出 → 保存路径 → 缓存文件路径），没设置就用默认。
@@ -325,6 +322,7 @@ void Setting::init()
 
 void Setting::dispose()
 {
+    if (setting) setting->flushDeferredSave();
     setting.reset();
 }
 
@@ -846,6 +844,38 @@ void Setting::save()
     }
 }
 
+// 高频 setter 用：只置一个 400ms 的防抖定时器，拖动停下后统一落盘一次。
+// 非 UI 线程（下载回调、剪贴板监听）直接同步保存，避免定时器随线程走丢。
+void Setting::saveDeferred()
+{
+    if (configReadOnly) return;
+    if (GetCurrentThreadId() != uiThreadId) { save(); return; }
+    if (saveDebounceTimer) KillTimer(nullptr, saveDebounceTimer);
+    // hWnd 传 NULL 的线程定时器会另发一个 id，所以必须记住返回值，不能拿常量去 Kill
+    saveDebounceTimer = SetTimer(nullptr, 0, kSaveDebounceMs, &Setting::onSaveDebounce);
+    // 定时器没装上（消息队列异常）：退回同步保存，别把这次修改丢了
+    if (!saveDebounceTimer) save();
+}
+
+void Setting::flushDeferredSave()
+{
+    if (!saveDebounceTimer) return;
+    KillTimer(nullptr, saveDebounceTimer);
+    saveDebounceTimer = 0;
+    save();
+}
+
+void CALLBACK Setting::onSaveDebounce(HWND, UINT, UINT_PTR id, DWORD)
+{
+    KillTimer(nullptr, id);
+    auto* self = get();
+    if (!self) return;
+    // 消息排队期间又改过一次设置：那是新定时器，这次旧回调不能把它当成已处理
+    if (self->saveDebounceTimer != id) return;
+    self->saveDebounceTimer = 0;
+    self->save();
+}
+
 JsonObject Setting::getToolObj(const std::wstring& tool)
 {
     // 用带默认值的重载：这两层在旧配置文件里都不存在，直接 GetNamedObject 会抛异常，
@@ -987,6 +1017,11 @@ void Setting::setFeatInt(const wchar_t* key, int v)
 	featuresObj().SetNamedValue(key, JsonValue::CreateNumberValue(v));
 	save();
 }
+void Setting::setFeatIntDeferred(const wchar_t* key, int v)
+{
+	featuresObj().SetNamedValue(key, JsonValue::CreateNumberValue(v));
+	saveDeferred();
+}
 std::wstring Setting::featStr(const wchar_t* key, const wchar_t* def)
 {
 	auto f = featuresObj();
@@ -1068,7 +1103,8 @@ void Setting::setCaptureToolbarAlign(int v) { setFeatInt(L"captureToolbarAlign",
 int Setting::getToolbarSize() { return featInt(L"toolbarSize", 1); }
 void Setting::setToolbarSize(int v)
 {
-    setFeatInt(L"toolbarSize", v < 0 ? 0 : (v > 2 ? 2 : v));
+    // 滑条每动一格都会进来：合并落盘，拖动停下后再写一次
+    setFeatIntDeferred(L"toolbarSize", v < 0 ? 0 : (v > 2 ? 2 : v));
     for (auto& listener : toolbarSizeListeners) {
         if (listener) listener();
     }
@@ -1081,7 +1117,13 @@ void Setting::addToolbarSizeListener(std::function<void()> listener)
 bool Setting::getSilentCapture() { return featBool(L"silentCapture", false); }
 void Setting::setSilentCapture(bool on) { setFeatBool(L"silentCapture", on); }
 bool Setting::getPauseHotkeysFullscreen() { return featBool(L"pauseHotkeysFullscreen", false); }
-void Setting::setPauseHotkeysFullscreen(bool on) { setFeatBool(L"pauseHotkeysFullscreen", on); }
+void Setting::setPauseHotkeysFullscreen(bool on)
+{
+    setFeatBool(L"pauseHotkeysFullscreen", on);
+    // 全屏检测改成事件驱动后没有轮询兜底：关掉这个开关时若正处在"已暂停"状态，
+    // 不会有下一次前台事件来恢复，这里立刻把热键装回去。
+    if (!on) setHotkeysSuppressed(false);
+}
 void Setting::setHotkeysSuppressed(bool on)
 {
     if (hotkeysSuppressed_ == on) return;
@@ -1096,7 +1138,7 @@ void Setting::setPinAutoFit(bool on) { setFeatBool(L"pinAutoFit", on); }
 int Setting::getPinDoubleClickAction() { return featInt(L"pinDoubleClickAction", 0); }
 void Setting::setPinDoubleClickAction(int v) { setFeatInt(L"pinDoubleClickAction", v); }
 int Setting::getPinOpacity() { return featInt(L"pinOpacity", 100); }
-void Setting::setPinOpacity(int v) { setFeatInt(L"pinOpacity", v); }
+void Setting::setPinOpacity(int v) { setFeatIntDeferred(L"pinOpacity", v); }
 int Setting::getDemoDefaultTool() { return featInt(L"demoDefaultTool", 0); }
 void Setting::setDemoDefaultTool(int v) { setFeatInt(L"demoDefaultTool", v); }
 int Setting::getDemoEdgeBehavior() { return featInt(L"demoEdgeBehavior", 0); }
@@ -1153,7 +1195,7 @@ void Setting::setToolDesignInt(const std::wstring& toolId, const std::wstring& k
 	design.SetNamedValue(toolId, one);
 	features.SetNamedValue(L"toolDesign", design);
 	features.SetNamedValue(L"toolDesignUsed", JsonValue::CreateBooleanValue(true));
-	save();
+	saveDeferred();
 }
 std::wstring Setting::getToolDesignStr(const std::wstring& toolId, const std::wstring& key, const std::wstring& def)
 {
@@ -1226,7 +1268,7 @@ void Setting::setToolLastInt(const std::wstring& toolId, const std::wstring& key
 	one.SetNamedValue(key, JsonValue::CreateNumberValue((double)value));
 	last.SetNamedValue(toolId, one);
 	features.SetNamedValue(L"toolLast", last);
-	save();
+	saveDeferred();
 }
 int Setting::getLastArrowHead() { return featInt(L"lastArrowHead", 0); }
 void Setting::setLastArrowHead(int v) { setFeatInt(L"lastArrowHead", v); }
@@ -1464,7 +1506,7 @@ UINT32 Setting::getMouseHighlightColor()
 void Setting::setMouseHighlightColor(UINT32 rgba)
 {
 	featuresObj().SetNamedValue(L"mouseHighlightColor", JsonValue::CreateNumberValue(static_cast<double>(rgba)));
-	save();
+	saveDeferred();
 }
 
 std::wstring Setting::defaultManualSaveFormat() { return L"ScreenShut_{{YYYY-MM-DD_HH-mm-ss}}"; }
@@ -1489,7 +1531,7 @@ void Setting::setAppTheme(int v) { setFeatInt(L"appTheme", v); }
 //   1) 每条都先正常 RegisterHotKey；
 //   2) 失败的那些攒起来，整体装一个低级键盘钩子兜底 —— 钩子先于常规热键与加速键取得按键，
 //      命中后消费该事件，效果上等同于该组合由本进程持有；
-//   3) 同时起一个低频重试，等其他进程释放该组合后再切回 RegisterHotKey（并摘掉钩子）。
+//   3) 不设周期轮询：前台切换 / 会话结束等事件到来时由 retryHotkeys() 再抢一次（见 App）。
 void Setting::applyHotkeys()
 {
     auto* lingApp = Ling::App::get();
@@ -1500,6 +1542,7 @@ void Setting::applyHotkeys()
     for (const auto& hk : kHotkeys) lingApp->unRegHotKey(hk.msgId);
 
     std::vector<HotkeyHook::Binding> fallback;
+    hotkeyFallbacks_.clear();
     // 同一把组合键只注册一次（先到先得）：两处配了同一个键时，RegisterHotKey 只有一条能成功，
     // 另一条会退到钩子上 —— 结果是一下按键触发两个动作。这里直接跳过重复项。
     std::vector<std::wstring> usedChords;
@@ -1518,10 +1561,39 @@ void Setting::applyHotkeys()
         fallback.push_back({ chord, [id]() {
             if (auto* self = get()) self->runHotkeyAction(id);
         } });
+        hotkeyFallbacks_.push_back({ id, chord });
     }
     HotkeyHook::setBindings(std::move(fallback));
-    if (HotkeyHook::installed()) startHotkeyRetry();
-    else stopHotkeyRetry();
+}
+
+// 事件驱动重试：只对仍落在兜底钩子上的键再试一次 RegisterHotKey。
+// 一条都没抢回来时不重建钩子（重建 = 停线程 + 重装，没必要每次前台切换都做一遍）。
+// 系统因低级钩子回调超时（LowLevelHooksTimeout）静默摘钩时这里察觉不到 —— 本钩子的
+// 回调只做一次 PostMessage，正常远低于该超时；下一次配置变更 / 会话重装会自然恢复。
+void Setting::retryHotkeys()
+{
+    if (hotkeysYielded_ || hotkeysSuppressed_ || hotkeyFallbacks_.empty()) return;
+    // 设置页正在等用户按键：重装钩子会顺带清掉录制状态（见 HotkeyHook::uninstall）
+    if (HotkeyHook::capturing()) return;
+    auto* lingApp = Ling::App::get();
+    if (!lingApp) return;
+    std::vector<std::pair<std::wstring, std::wstring>> still;
+    std::vector<HotkeyHook::Binding> bindings;
+    bool changed = false;
+    for (const auto& [id, chord] : hotkeyFallbacks_) {
+        UINT msgId = 0;
+        for (const auto& hk : kHotkeys) {
+            if (id == hk.id) { msgId = hk.msgId; break; }
+        }
+        if (msgId && lingApp->regHotKey(chord, msgId)) { changed = true; continue; }
+        still.push_back({ id, chord });
+        bindings.push_back({ chord, [id]() {
+            if (auto* self = get()) self->runHotkeyAction(id);
+        } });
+    }
+    if (!changed && HotkeyHook::installed()) return;
+    hotkeyFallbacks_ = std::move(still);
+    HotkeyHook::setBindings(std::move(bindings));
 }
 
 // 一条全局热键要执行的动作。id 取自 kHotkeys。
@@ -1566,7 +1638,7 @@ void Setting::suspendShortcutKeys()
     if (auto* lingApp = Ling::App::get())
         for (const auto& hk : kHotkeys) lingApp->unRegHotKey(hk.msgId);
     HotkeyHook::uninstall();
-    stopHotkeyRetry();
+    hotkeyFallbacks_.clear();
 }
 
 // 录制结束（保存或取消）后调用：按配置重新注册全部全局热键
@@ -1583,41 +1655,6 @@ void Setting::setHotkeysYielded(bool yielded)
     hotkeysYielded_ = yielded;
     if (yielded) suspendShortcutKeys();
     else applyHotkeys();
-}
-
-void Setting::startHotkeyRetry()
-{
-    if (hotkeyRetryTimer) return;
-    hotkeyRetryTick = 0;
-    // hwnd 传 NULL 的定时器：回调在装它的线程（UI 线程）的消息泵里跑，不需要窗口
-    hotkeyRetryTimer = SetTimer(nullptr, kHotkeyRetryTimerId, kHotkeyRetryMs, &Setting::onHotkeyRetry);
-}
-
-void Setting::stopHotkeyRetry()
-{
-    if (!hotkeyRetryTimer) return;
-    KillTimer(nullptr, hotkeyRetryTimer);
-    hotkeyRetryTimer = 0;
-    hotkeyRetryTick = 0;
-}
-
-void CALLBACK Setting::onHotkeyRetry(HWND, UINT, UINT_PTR id, DWORD)
-{
-    auto* self = get();
-    if (!self) return;
-    // hWnd 传 NULL 的线程定时器会**忽略 nIDEvent 并另发一个 id**（见 startHotkeyRetry），
-    // 所以这里只能和 SetTimer 的返回值比；拿 kHotkeyRetryTimerId 比永远不相等 → 重试从不执行。
-    if (id != self->hotkeyRetryTimer) return;
-    ++self->hotkeyRetryTick;
-    // **不设重试次数上限**。此前重试满 1 分钟即停止，导致：开机时某条键被其他程序短暂占用 →
-    // 落到钩子上 → 对方释放后无线程重新抢占 → 钩子再被系统摘除或被其他程序抢占 →
-    // 该热键即永久失效（实测表现为"按下数次无响应，托盘点击一次截图后恢复"）。
-    // 现在只要仍有键落在钩子上，就每 30 秒重试一次，每次同时完成三件事：
-    //   ① 再抢一次 RegisterHotKey —— 对方放开了就立刻回到干净路径，并把钩子摘掉；
-    //   ② 重建钩子 —— 被系统摘除或上次安装失败的钩子在此重新安装（自动恢复）；
-    //   ③ 清掉过期钩子线程 —— 换代后没退干净的旧线程会自己卸钩退出（见 HotkeyHook）。
-    // 全都回到 RegisterHotKey 时，applyHotkeys 中会同时调用 stopHotkeyRetry()，定时器随之停止。
-    self->applyHotkeys();
 }
 
 void Setting::initShortcutKeys()
@@ -1641,9 +1678,9 @@ void Setting::initShortcutKeys()
 bool Setting::getPinBorderDefaultEnabled() { return featBool(L"pinBorderDefaultEnabled", true); }
 void Setting::setPinBorderDefaultEnabled(bool on) { setFeatBool(L"pinBorderDefaultEnabled", on); }
 int Setting::getPinBorderWidth() { return featInt(L"pinBorderWidth", 2); }
-void Setting::setPinBorderWidth(int v) { setFeatInt(L"pinBorderWidth", v); }
+void Setting::setPinBorderWidth(int v) { setFeatIntDeferred(L"pinBorderWidth", v); }
 int Setting::getPinBorderRadius() { return featInt(L"pinBorderRadius", 6); }
-void Setting::setPinBorderRadius(int v) { setFeatInt(L"pinBorderRadius", v); }
+void Setting::setPinBorderRadius(int v) { setFeatIntDeferred(L"pinBorderRadius", v); }
 UINT32 Setting::getPinBorderColor()
 {
     auto f = featuresObj();
@@ -1655,7 +1692,7 @@ UINT32 Setting::getPinBorderColor()
 void Setting::setPinBorderColor(UINT32 argb)
 {
     featuresObj().SetNamedValue(L"pinBorderColor", JsonValue::CreateNumberValue(static_cast<double>(argb)));
-    save();
+    saveDeferred();
 }
 
 // ================ 托盘图标 ================

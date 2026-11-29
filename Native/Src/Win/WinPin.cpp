@@ -204,11 +204,14 @@ void WinPin::onClosed()
 		}
 	}
 	if (toolOcr) { toolOcr->close(); toolOcr.reset(); }
+	// 荧光笔混合效果持有 D2D 设备引用：贴图收工时放掉
+	releaseBlendEffects();
 	if (toolSub) toolSub->close();
 	if (toolCap) toolCap->close();
-	// 贴图上做过识别/翻译时，引擎（PP-OCRv6 约 100MB、离线翻译模型几百 MB）也在本进程常驻。
-	// 与截图窗一致：这张贴图收工就把它们还回去，下次要用再重建（release 内部加锁，安全）。
-	LwPpOcrEngine::release();
+	// 贴图上做过识别/翻译时，PP-OCRv6 引擎（约 100MB）也在本进程常驻。
+	// OCR 引擎按空闲 5 分钟回收（见 App::noteOcrActivity / 空闲定时器），这里只重置倒计时；
+	// 立刻 release 会让「关掉一张再贴一张」每次都冷启动一次。
+	App::noteOcrActivity();
 	shapeHover = nullptr;
 	editingText = nullptr;
 	Ling::App::get()->dq.TryEnqueue([this]() {
@@ -217,7 +220,7 @@ void WinPin::onClosed()
 			if (Ling::App::get()->args[L"--auto-quit"] == L"true") {
 				Ling::App::get()->quit(0);
 			}
-			// 一张贴图都不剩了：稍后把贴图专用的资源（引擎、图形设备）还回去
+			// 一张贴图都不剩了：稍后把贴图专用的图形资源还回去（OCR 引擎按空闲计时单独回收）
 			App::scheduleIdleRelease();
 		}
 	});
@@ -1021,6 +1024,9 @@ void WinPin::onDown(POINT pos, BOOL isRight)
 
 void WinPin::onMove(POINT pos)
 {
+	// OCR 结果浮层是独立窗口：它的悬停控件/按钮以前靠 100ms 轮询，
+	// 现在由贴图把鼠标移动转发过去（含 INT_MAX 离开哨兵）。
+	if (toolOcr && toolOcr->hwnd) toolOcr->onHostMouseMove(pos);
 	// 鼠标移出贴图（mouseLeave 以 INT_MAX 回调进来）：结束这次的"滚轮调透明度"会话，
 	// 下次重新悬停仍按常规显示原图（见 effectiveOpacity）。
 	if (!isMouseIn) opacityWheelShown = false;
@@ -1033,7 +1039,7 @@ void WinPin::onMove(POINT pos)
 		if (GetCapture() == hwnd) ReleaseCapture();
 	}
 	if (pos.x == INT_MAX) {
-		// 识别浮层开着：悬停态由浮层的轮询统一维护（光标移到浮层上会先收到这里的 MOUSELEAVE）
+		// 识别浮层开着：悬停态已由上面的 onHostMouseMove 转发给浮层，这里不用再重复处理
 		if (toolOcr && toolOcr->hwnd && !thumbnail) return;
 		if (hoverBtn != HoverBtn::None || hoverChromeVisible) {
 			this->hideHoverChrome();
@@ -1566,9 +1572,10 @@ void WinPin::toggleOcrPanel(bool copyText)
 	toolOcr->repaintChrome();
 	// 自动识别（钉图即识别）不抢剪贴板，避免把用户剪贴板里的东西冲掉
 	if (copyText && result.ok && !result.text.empty()) Ling::Util::setTextToClipboard(result.text);
-	// 贴图识别的是同一张图，结果出来之后就不会再需要引擎了 —— 立刻还回去（常驻约 100MB），
-	// 仅在更换贴图或重新识别时重建，避免其随贴图长期驻留。
-	LwPpOcrEngine::release();
+	// 贴图识别的是同一张图，结果出来之后就不会再需要引擎了 —— 但不要立刻释放：
+	// 连续贴图/重新识别很常见，按「最后一次使用后空闲 5 分钟」回收（见 App 的空闲定时器），
+	// 这里只重置空闲倒计时，避免每次都冷启动加载模型。
+	App::noteOcrActivity();
 	refresh();
 }
 

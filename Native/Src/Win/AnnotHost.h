@@ -77,6 +77,8 @@ public:
 	bool pasteShapes();
 	// 图形设备要重建 / 退出前清空缓冲（缓冲里的形状可能还挂着设备资源）
 	static void clearShapeClipboard();
+	// 释放荧光笔混合效果（它们持有设备引用，拆 D2D 设备前必须放掉，否则设备内存回收不掉）
+	void releaseBlendEffects();
 	// 用画板像素矩形做框选（图片编辑器的橡皮筋同时选容器与标注）
 	void selectShapesInRect(const D2D1_RECT_F& rect, bool additive);
 	bool hasAnyAnnotSelection() const;
@@ -243,9 +245,9 @@ protected:
 	ULONGLONG sizePreviewPulseUntil{ 0 };
 	// 最近一次调整的是形状参数（边数/角数/圆角）还是笔迹粗细
 	bool sizePreviewShape{ false };
-	// 荧光笔滤色混合：一次 paintShapes 内共用的一组效果（进入时重置，避免跨帧持有已销毁上下文的资源）
+	// 荧光笔滤色混合：按 D2D 设备缓存的一组效果（设备没换就一直复用，不随每帧重建）
 	Microsoft::WRL::ComPtr<ID2D1Effect> hiBlendCrop_, hiBlendMatrix_;
-	ID2D1DeviceContext* hiBlendCtx_{ nullptr };
+	ID2D1Device* hiBlendDevice_{ nullptr };
 	// 拖动已有标注：记录编辑前的几何，抬手时补一条撤销步骤
 	ShapeBase* editStepTarget{ nullptr };
 	std::vector<float> editStepBefore;

@@ -2138,6 +2138,8 @@ void WinCap::onCreated()
 void WinCap::layout()
 {
     Ling::WinBase::layout();    if (!canvas) return;
+    // 窗口不可见（被隐藏）时没有任何像素会进合成器，整帧跳过
+    if (!IsWindowVisible(hwnd)) return;
     auto ctx = canvas->startPaint();
     if (!ctx) return;
     ctx->Clear(0);
@@ -2151,7 +2153,9 @@ void WinCap::layout()
     if (snapBg) {
         ctx->DrawBitmap(snapBg, destRect);
     }
-    else if (!hideScreenImg) {
+    else if (!hideScreenImg && screenImg) {
+        // 抓屏彻底失败时 screenImg 为空（Util::captureScreen 失败会返回空缓冲）：
+        // 不画底图也比把空指针交给 DrawBitmap 安全，工具栏/选框照常可用
         ctx->DrawBitmap(screenImg.Get(), destRect);
     }
     // 演示画布：白板背景先于标注绘制（PPT 模式不画，露出下面放映窗口）
@@ -2233,10 +2237,38 @@ void WinCap::layout()
         paintKeyOverlay(ctx);
     }
     canvas->finishPaint();
-    // 识别浮层里的"标注镜像"跟着本窗口一起重画（标注一变就同步，避免两个窗口错帧）
-    if (toolOcr) toolOcr->repaintOverlay();
-    // 录制期：选框 chrome 在独立窗口里，跟着本帧一起重画（同坐标，直接复用 cutMask 几何）
-    if (chrome_) chrome_->refresh();
+    // 识别浮层里的"标注镜像"跟着本窗口一起重画（标注一变就同步，避免两个窗口错帧）。
+    // 没有标注时镜像层是空的，不必为它再整窗重绘一次 OCR 浮层。
+    if (toolOcr) {
+        const bool mirror = hasAnnotShapes();
+        if (mirror || ocrMirrorHadShapes_) {
+            toolOcr->repaintOverlay();
+            ocrMirrorHadShapes_ = mirror;
+        }
+    }
+    // 录制期：选框 chrome 在独立窗口里。它是一整块独立顶层窗，无条件每帧重画等于把
+    // 整屏合成两遍 —— 只有选框几何/标签变了，或鼠标特效正在推进（轨迹渐隐、波纹、
+    // 高亮跟随、单击放大）时才刷新。
+    if (chrome_ && cutMask) {
+        auto* st = Setting::get();
+        const bool highlightLive = st && capVideo && capVideo->isRecording()
+            && st->getMouseTrailEffect() == Setting::kMouseTrailHighlight;
+        const bool fxActive = highlightLive || !mouseTrail_.points.empty()
+            || !mouseClicks_.empty() || zoomCursorHidden_;
+        const D2D1_RECT_F& r = cutMask->maskRect;
+        const bool geomChanged = !chromeSigValid_
+            || chromeSigRect_.left != r.left || chromeSigRect_.top != r.top
+            || chromeSigRect_.right != r.right || chromeSigRect_.bottom != r.bottom
+            || chromeSigLabel_ != cutMask->hideLabel;
+        // fxActive 只覆盖"这一帧还有内容"；特效刚结束的那一帧也要刷，把最后一帧擦掉
+        if (fxActive || chromeFxWasActive_ || geomChanged) {
+            chrome_->refresh();
+            chromeSigRect_ = r;
+            chromeSigLabel_ = cutMask->hideLabel;
+            chromeSigValid_ = true;
+        }
+        chromeFxWasActive_ = fxActive;
+    }
 }
 
 void WinCap::applyMaskHitCursor(MaskHit hit)
@@ -3387,6 +3419,8 @@ void WinCap::copyCurrentStage()
 ComPtr<ID2D1Bitmap1> WinCap::getCutImg()
 {
     ComPtr<ID2D1Bitmap1> cutImg;
+    // 抓屏失败（screenImg 为空）时没有可裁的底图：返回空位图，由贴图侧按空图处理
+    if (!screenImg || !cutMask) return cutImg;
     // 选区可能带小数：统一向外对齐到整像素，避免右下边被截掉一列
     const D2D1_RECT_U rect = pixelAlignedRect(cutMask->maskRect);
     const UINT32 cw = rect.right - rect.left;
@@ -3624,6 +3658,9 @@ void WinCap::updateInfoBarTip(POINT pos)
 
 void WinCap::onMove(POINT pos)
 {
+    // OCR 结果浮层是独立窗口：它的右上角按钮悬停态以前靠 100ms 轮询，
+    // 现在由宿主把鼠标移动转发过去（含 INT_MAX 离开哨兵）。
+    if (toolOcr && toolOcr->hwnd) toolOcr->onHostMouseMove(pos);
     // 光标离开窗口时 Ling 会投递一个 INT_MAX 的哨兵位置（其它浮层也是这么判的）。
     // 不能拿它当真实坐标：setPixPos 会把它夹到窗口右下角，放大镜就闪到右下角去了。
     if (pos.x == INT_MAX || pos.y == INT_MAX) {
@@ -3927,14 +3964,15 @@ void WinCap::onClosed()
     annotLive = false;
     // 选框层先收：它每帧都要读 cutMask，必须赶在 cutMask 释放/停绘之前销毁
     chrome_.reset();
-    // 截图会话结束：把离线翻译引擎（模型几百 MB）还回去。它平时按语言对常驻换速度，
-    // 但这一次截图已经收工，没有继续留着的理由 —— 下次要用再重新加载。
-    // release() 内部加锁：若还有后台翻译在跑会等它收尾，不会把正在用的引擎抽掉。
-    // 同理把离线识别引擎（PP-OCRv6，常驻约 100MB）还回去：一次截图已经收工，
-    // 没有继续留着的理由 —— lw_ocr_free 会把引擎内存真正交还，下次要用再重建。
-    LwPpOcrEngine::release();
+    // 荧光笔混合效果持有 D2D 设备引用：会话收工时放掉，否则空闲回收时设备内存降不下去
+    releaseBlendEffects();
+    // 截图会话结束：OCR 引擎不在这里释放 —— 它按「最后一次使用/关闭后空闲 5 分钟」回收
+    //（见 App 的空闲定时器），连续截图/贴图时不必反复冷启动；这里只重置空闲倒计时。
+    App::noteOcrActivity();
     // 会话结束：把那几条临时全局键从钩子上撤掉（幂等，本来没挂也安全）
     syncGlobalCommandKeys(0);
+    // 临时键让出来之后，之前被占着而落到兜底钩子上的全局键再抢一次 RegisterHotKey
+    if (auto* st = Setting::get()) st->retryHotkeys();
     stopKeyOverlay();
     if (capVideo) capVideo->dispose();
     if (capLong) capLong->dispose();

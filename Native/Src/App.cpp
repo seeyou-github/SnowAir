@@ -22,8 +22,45 @@ std::unique_ptr<App> app;
 namespace {
     // —— 贴图全部关掉后的空闲资源回收 ——
     constexpr int kIdleReleaseDelayMs = 1200;
-    // 每安排一次回收就 +1：延迟期间又贴了新东西时，旧的那次自动作废
-    std::atomic<unsigned> g_idleReleaseGen{ 0 };
+    UINT_PTR g_idleReleaseTimer{ 0 };
+    // —— OCR 引擎空闲回收 ——
+    // 引擎常驻几十到几百 MB，但冷启动要重新加载模型（明显卡顿）。最后一次使用/关闭后
+    // 空闲满 5 分钟才还回去；期间再用一次就重新计时。
+    constexpr UINT kOcrIdleReleaseMs{ 5 * 60 * 1000 };
+    UINT_PTR g_ocrIdleTimer{ 0 };
+    std::atomic<ULONGLONG> g_lastOcrUseMs{ 0 };
+
+    void armOcrIdleTimer(UINT ms);
+
+    void releaseOcrIfIdle()
+    {
+        const ULONGLONG last = g_lastOcrUseMs.load(std::memory_order_relaxed);
+        const ULONGLONG now = GetTickCount64();
+        const ULONGLONG idle = now > last ? now - last : 0;
+        // 还没满 5 分钟：按剩余时间再排一次（last == 0 表示从没用过，引擎没加载，直接收）
+        if (last && idle < (ULONGLONG)kOcrIdleReleaseMs) {
+            armOcrIdleTimer((UINT)(kOcrIdleReleaseMs - idle));
+            return;
+        }
+        // 正在识别：拿不到锁就过几秒再试，绝不让 UI 线程等识别跑完
+        if (!LwPpOcrEngine::releaseIfIdle()) {
+            armOcrIdleTimer(5000);
+            return;
+        }
+        armOcrIdleTimer(kOcrIdleReleaseMs);
+    }
+
+    void armOcrIdleTimer(UINT ms)
+    {
+        if (g_ocrIdleTimer) KillTimer(nullptr, g_ocrIdleTimer);
+        // hWnd 传 NULL 的线程定时器会忽略 nIDEvent 另发一个 id，必须记住返回值才能 Kill
+        g_ocrIdleTimer = SetTimer(nullptr, 0, ms, +[](HWND, UINT, UINT_PTR id, DWORD) {
+            KillTimer(nullptr, id);
+            if (g_ocrIdleTimer != id) return;
+            g_ocrIdleTimer = 0;
+            releaseOcrIfIdle();
+        });
+    }
 
     void releaseIdleGraphicsNow()
     {
@@ -32,8 +69,6 @@ namespace {
         // 还有别的 Ling 窗口（截图 / 设置 / 工具条 / 菜单）开着：图形设备不能拆
         auto* lingApp = Ling::App::get();
         if (!lingApp || !lingApp->windows.empty()) return;
-        // 识别引擎常驻几十到几百 MB，只有贴图和截图会用，这里一并还回去
-        LwPpOcrEngine::release();
         // 标注复制缓冲里的形状可能还挂着设备资源，拆设备前先清掉
         AnnotHost::clearShapeClipboard();
         // 图形设备（D3D/D2D + 它内部的显存 / 内存分配池）：一个窗口都没有了就没有用处
@@ -48,16 +83,20 @@ void App::scheduleIdleRelease()
     auto* lingApp = Ling::App::get();
     if (!lingApp) return;
     // 延迟一拍再收：关掉一张又马上贴下一张时不会反复重建 D3D 设备。
-    // 用工作线程等一拍再回 UI 线程执行（DispatcherQueue 可以从任意线程投递）。
-    const auto dq = lingApp->dq;
-    const unsigned myGen = ++g_idleReleaseGen;
-    std::thread([dq, myGen]() {
-        std::this_thread::sleep_for(std::chrono::milliseconds(kIdleReleaseDelayMs));
-        dq.TryEnqueue([myGen]() {
-            if (myGen != g_idleReleaseGen.load()) return;   // 期间又贴过：作废
-            releaseIdleGraphicsNow();
-        });
-    }).detach();
+    // 调用方本来就在 UI 线程（WinPin 的关闭回调在 dq 里），直接用 UI 定时器，
+    // 不再为每次关贴图 detach 一个工作线程。
+    if (g_idleReleaseTimer) KillTimer(nullptr, g_idleReleaseTimer);
+    g_idleReleaseTimer = SetTimer(nullptr, 0, kIdleReleaseDelayMs, +[](HWND, UINT, UINT_PTR id, DWORD) {
+        KillTimer(nullptr, id);
+        if (g_idleReleaseTimer != id) return;   // 期间又安排过一次：这次作废
+        g_idleReleaseTimer = 0;
+        releaseIdleGraphicsNow();
+    });
+}
+
+void App::noteOcrActivity()
+{
+    g_lastOcrUseMs.store(GetTickCount64(), std::memory_order_relaxed);
 }
 
 namespace {
@@ -88,6 +127,47 @@ namespace {
         return rc.left <= m.left + 1 && rc.top <= m.top + 1
             && rc.right >= m.right - 1 && rc.bottom >= m.bottom - 1;
     }
+
+    // —— 前台窗口全屏检测（事件驱动） ——
+    // 以前是 1 秒轮询一次，绝大多数时候什么都没变。改成 WinEvent 钩子：只在真的换了
+    // 前台窗口、或前台窗口的位置/大小变化时判断一次，并用一个短定时器合并突发事件。
+    constexpr UINT kFullscreenProbeDelayMs{ 150 };
+    HWINEVENTHOOK g_foregroundHook{ nullptr };
+    HWINEVENTHOOK g_locationHook{ nullptr };
+    UINT_PTR g_fullscreenProbeTimer{ 0 };
+
+    void scheduleFullscreenProbe();
+
+    void CALLBACK onForegroundWinEvent(HWINEVENTHOOK, DWORD event, HWND hwnd,
+        LONG idObject, LONG idChild, DWORD, DWORD)
+    {
+        if (event == EVENT_SYSTEM_FOREGROUND) {
+            scheduleFullscreenProbe();
+            return;
+        }
+        // 位置/大小变化只关心前台窗口本身：拖窗口、最大化、进出全屏都会走到这里
+        if (event == EVENT_OBJECT_LOCATIONCHANGE && idObject == OBJID_WINDOW && idChild == 0
+            && hwnd && hwnd == GetForegroundWindow()) {
+            scheduleFullscreenProbe();
+        }
+    }
+
+    void scheduleFullscreenProbe()
+    {
+        // 合并突发事件：切全屏/拖动窗口会在极短时间内连发一串事件
+        if (g_fullscreenProbeTimer) KillTimer(nullptr, g_fullscreenProbeTimer);
+        g_fullscreenProbeTimer = SetTimer(nullptr, 0, kFullscreenProbeDelayMs,
+            +[](HWND, UINT, UINT_PTR id, DWORD) {
+                KillTimer(nullptr, id);
+                if (g_fullscreenProbeTimer != id) return;
+                g_fullscreenProbeTimer = 0;
+                auto* st = Setting::get();
+                if (!st) return;
+                st->setHotkeysSuppressed(st->getPauseHotkeysFullscreen() && foregroundFullscreen());
+                // 前台切换也是把「被别的程序占着的热键」抢回来的时机（见 Setting::retryHotkeys）
+                st->retryHotkeys();
+            });
+    }
 }
 
 
@@ -115,19 +195,28 @@ void App::init()
             WinCap::warmupOnce();
     });
     // 全屏窗口监听：设置里开了「全屏窗口时关闭全局热键」后，其他程序全屏时暂停全部热键，
-    // 退出全屏自动恢复。1 秒轮询足够（切全屏/退出全屏本来就有过渡帧）。
-    // 注意 hWnd 传 NULL 的线程定时器：系统会**忽略 nIDEvent，另发一个 id**（回调里的 id 不是 0x5A1B），
-    // 所以回调里不能按 id 过滤，否则每次都直接 return —— 定时器等于没开，热键永远不会暂停。
-    // 这个回调只由本定时器触发（WM_TIMER 的 lParam 就是它），不需要再校验 id。
-    SetTimer(nullptr, 0x5A1B, 1000, +[](HWND, UINT, UINT_PTR, DWORD) {
-        auto* st = Setting::get();
-        if (!st) return;
-        st->setHotkeysSuppressed(st->getPauseHotkeysFullscreen() && foregroundFullscreen());
-    });
+    // 退出全屏自动恢复。用 WinEvent 钩子代替 1 秒轮询：只有前台切换 / 窗口位置变化时才判断，
+    // 回调在 UI 线程执行（WINEVENT_OUTOFCONTEXT 通过本线程消息队列派发）。
+    g_foregroundHook = SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND,
+        nullptr, onForegroundWinEvent, 0, 0, WINEVENT_OUTOFCONTEXT);
+    g_locationHook = SetWinEventHook(EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_LOCATIONCHANGE,
+        nullptr, onForegroundWinEvent, 0, 0, WINEVENT_OUTOFCONTEXT);
+    // OCR 引擎的空闲回收：常驻但只在最后一次使用/关闭满 5 分钟后才释放，
+    // 避免每次开关截图/贴图都冷启动一次（加载模型要几百毫秒）。
+    armOcrIdleTimer(kOcrIdleReleaseMs);
+    // 启动时补一次全屏判断：若程序是在全屏应用之上启动的，没有前台切换事件也要先把热键摘掉
+    scheduleFullscreenProbe();
 }
 
 void App::dispose()
 {
+    // 事件钩子和空闲定时器都挂在 UI 线程的消息队列上，先摘掉再拆窗口
+    if (g_foregroundHook) { UnhookWinEvent(g_foregroundHook); g_foregroundHook = nullptr; }
+    if (g_locationHook) { UnhookWinEvent(g_locationHook); g_locationHook = nullptr; }
+    if (g_fullscreenProbeTimer) { KillTimer(nullptr, g_fullscreenProbeTimer); g_fullscreenProbeTimer = 0; }
+    if (g_idleReleaseTimer) { KillTimer(nullptr, g_idleReleaseTimer); g_idleReleaseTimer = 0; }
+    if (g_ocrIdleTimer) { KillTimer(nullptr, g_ocrIdleTimer); g_ocrIdleTimer = 0; }
+    LwPpOcrEngine::release();
     // 托盘单例的析构还会去碰 Ling 的事件表、菜单窗口和图标缓存，必须赶在它们之前拆；
     // 留到静态析构时，图标缓存（TrayIcon 里的 g_cache）可能已被先一步销毁 → 退出时崩溃
     Tray::dispose();
